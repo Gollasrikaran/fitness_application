@@ -15,7 +15,8 @@ from store.seed import EXERCISE_PROPERTIES, _aliases, _from_csv, _rows
 
 TODAY = date(2026, 10, 30)
 NEW = ["belly_breathing", "pursed_lip_breathing"]
-NORMAL = {"bp": {"sys": 125.0, "dia": 80.0, "date": "2026-10-20"}}
+# With a SpO2 too: with none, the asthma card (fix 16) leaves out vigorous exercise.
+NORMAL = {"bp": {"sys": 125.0, "dia": 80.0, "date": "2026-10-20"}, "spo2": {"value": 97.0, "date": "2026-10-20"}}
 
 
 @pytest.fixture

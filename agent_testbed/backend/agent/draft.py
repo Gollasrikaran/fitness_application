@@ -34,6 +34,7 @@ from agent.routing import _record_span
 from agent.llm import ask_structured
 from agent.prompts import DRAFT
 from app.source import clinic
+from store import cards as condition_cards
 from store import plans as plan_store
 from store.db import session
 from store.models import AskQuestion, Condition, PlanProposal
@@ -78,8 +79,11 @@ def patient_for_ai(assessment: dict, patient: dict) -> dict:
     """What the draft AI reads about the patient. The assessment's medicine
     notes ("Medicine: ...") are left out: they are for the doctor only, and
     the plan is never chosen or explained by medicines (6959e408, 2026-11-18:
-    the AI justified a balance exercise with cetirizine's drowsiness)."""
-    return {**patient, "problem": assessment["problem"], "body_area": assessment["body_area"],
+    the AI justified a balance exercise with cetirizine's drowsiness). The
+    exercise screening's note is left out too: it is shown to the doctor
+    once, and the AI kept repeating it in its reason (fix 15, B3)."""
+    shared = {k: v for k, v in patient.items() if k != "eligibility_note"}
+    return {**shared, "problem": assessment["problem"], "body_area": assessment["body_area"],
             "conditions": [{"code": c["code"], "name": c["name"]} for c in assessment["conditions"]],
             "concerns": [c for c in assessment["concerns"] if not c.lower().startswith("medicine:")]}
 
@@ -219,8 +223,6 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
                                    load_reference(db).latest_visit_days())
 
     def save(source: str, exercises: list[dict], instructions: str, reason: str) -> PlanProposal:
-        if patient.get("eligibility_note"):  # information for the doctor only: it never changes the draft
-            reason = f"{patient['eligibility_note']}\n{reason}"
         if provisional:  # the draft is still made: the doctor decides (fix 12)
             reason = f"{provisional}\n{reason}"
         weekly = plan_store.minutes_per_week(exercises)
@@ -228,6 +230,8 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
             reason += (f"\nWalking starts at {weekly} minutes a week; the research benefits are seen at about "
                        f"{BENEFIT_MINUTES}. The plan is reviewed {plan_store.review_days(db)} days after approval, "
                        "when the dose can be raised.")
+        if patient.get("eligibility_note"):  # for the doctor only, once, last (fix 15, B3): never changes the draft
+            reason += f"\n{patient['eligibility_note']}"
         proposal = PlanProposal(
             patient_id=patient_id, assessment_id=assessment["id"], kind="update" if current else "starter",
             source=source, instructions=instructions, exercises=exercises, reason=reason, conditions=codes,
@@ -263,7 +267,7 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     if not problems:
         reason = "\n".join([answer.reason.strip(), *profile_rules,
                             "Doses are the reviewed starting doses from the safety rules."])
-        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises), reason)
+        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises, readings), reason)
 
     log.warning("AI draft not used for patient %s: %s", patient_id, "; ".join(problems))
     exercises, profile_rules = plan_store.starter_exercises(db, codes, patient.get("age"), patient.get("bmi"), readings=readings)
@@ -274,7 +278,7 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         return doctor([f"The rules could not build a safe draft: {'; '.join(broken) or 'no exercises'}"])
     reason = "\n".join([f"AI draft not used: {'; '.join(problems)}.",
                         f"Exercises chosen by the safety grid for: {label}.", *profile_rules])
-    return save("rules", exercises, patient_instructions(db, codes, RULES_OPENING, exercises), reason)
+    return save("rules", exercises, patient_instructions(db, codes, RULES_OPENING, exercises, readings), reason)
 
 
 # The patient's instructions (fix 02, 2026-11-20): the AI writes only the
@@ -288,10 +292,12 @@ WARNING = ("Some puffing and mild muscle ache are normal. Stop and phone your do
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
 
-def patient_instructions(db: Session, codes: list[str], opening: str, exercises: list[dict]) -> str:
+def patient_instructions(db: Session, codes: list[str], opening: str, exercises: list[dict],
+                         readings: dict | None = None) -> str:
     """One line each: the opening, the effort (with a walking-type exercise),
-    each condition's advice (data/conditions.csv, patient_advice) and the
-    warning signs. A sentence two conditions share is written once."""
+    each condition's advice (data/conditions.csv, patient_advice), the advice
+    for a condition whose reading is missing (data/condition_cards.csv, fix
+    16) and the warning signs. A sentence two conditions share is written once."""
     lines = [opening.strip()]
     if any(x["activity_type"] in plan_store.CORE_AEROBIC for x in exercises):
         lines.append(EFFORT)
@@ -301,6 +307,7 @@ def patient_instructions(db: Session, codes: list[str], opening: str, exercises:
         seen.update(s.strip().lower() for s in new)
         if new:
             lines.append(" ".join(new))
+    lines += [c.advice for c in condition_cards.missing(condition_cards.load(db), codes, readings) if c.advice]
     lines.append(WARNING)
     return "\n".join(line for line in lines if line)
 
@@ -313,16 +320,35 @@ _ASKS = re.compile(r"please ask about it|please check the height|please check it
 
 
 def ask_first(db: Session, codes: list[str], patient: dict, assessment: dict) -> list[str]:
-    age, sex = patient.get("age"), str(patient.get("sex") or "").upper()
+    age, sex, bmi = patient.get("age"), str(patient.get("sex") or "").upper(), patient.get("bmi")
     groups = {"all", *codes}
     if age is not None and age >= plan_store.OLDER_AGE:
         groups.add("age60")
+    if bmi is not None and bmi >= plan_store.HIGH_BMI:  # the ability questions (fix 15, R1/R2)
+        groups.add("bmi30")
     if sex.startswith("F") and age is not None and 18 <= age <= 49:
         groups.add("women18_49")
     questions = [q.question for q in db.scalars(select(AskQuestion).order_by(AskQuestion.id))
                  if groups & {w.strip() for w in q.who.split("|")}]
+    repeat = repeat_bp(db, codes, assessment)
+    # Fix 16: a condition's missing reading comes first ("order a fasting sugar or HbA1c").
+    missing = [c.ask for c in condition_cards.missing(condition_cards.load(db), codes, assessment.get("readings"))
+               if c.ask]
     own = [f"From the record: {c}" for c in assessment.get("concerns") or [] if _ASKS.search(c)]
-    return list(dict.fromkeys([*questions, *own]))
+    return list(dict.fromkeys([*missing, *questions, *([repeat] if repeat else []), *own]))
+
+
+def repeat_bp(db: Session, codes: list[str], assessment: dict) -> str | None:
+    """One BP reading alone sets limits on the plan: ask for a repeat (fix 15,
+    R3; 03cf014c: one reading of 131/90 left out 3 exercises). Not when the
+    BP is an average of several readings, or there is no reading."""
+    bp = (assessment.get("readings") or {}).get("bp")
+    if not bp or bp.get("count", 1) > 1:
+        return None
+    blocked, _ = plan_store.reading_limits(db, [], {"bp": bp})  # this reading's own limits only (no card)
+    if not blocked:
+        return None
+    return f"Repeat BP before approving: the limits come from one reading ({plan_store.reading_text('bp', bp)})."
 
 
 def assessment_age(patient: dict) -> int | None:

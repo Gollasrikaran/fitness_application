@@ -104,6 +104,8 @@ const READING = {
   hb: ["Hb", (r) => `${r.value} g/dL`],
   spo2: ["SpO2", (r) => `${r.value}%`],
   pulse: ["Pulse", (r) => `${r.value}/min`],
+  hba1c: ["HbA1c", (r) => `${r.value}%`],
+  tsh: ["TSH", (r) => `${r.value} mIU/L`],
 };
 function readingsText(readings) {
   const known = Object.keys(READING).filter((k) => k in readings);

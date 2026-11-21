@@ -72,6 +72,7 @@ def programme(db: Session, context: dict, ref: Reference, rules: RuleResult, ass
                                                   for v in context["visits"]]
         windows = {m: ref.windows.get((m, "reading")) or d for m, d in plan_store.READING_WINDOWS.items()}
         readings = plan_store.latest_readings(vitals, today, plan_store.READING_DAYS, windows)
+        readings["bmi"] = plan_store.bmi_reading(context)
         source = "our rules alone (no plan generated yet)"
     codes, reasons = decided["codes"], decided["severe_reasons"]
 

@@ -130,9 +130,25 @@ def test_condition_recorded_severe_by_a_doctor_is_severe(db):
     assert any("Recorded by a doctor as severe" in r for r in out["severe_reasons"])
 
 
-def test_ai_severe_makes_it_severe(db):
-    out = finalize(context(), load_reference(db), RuleResult(), ai("severe"), [])
+def test_ai_severe_with_a_checked_reason_makes_it_severe(db):
+    """Fix 15 (2026-11-21): the AI's "severe" needs a reason quoted from the record."""
+    because = {"quote": "chest pain on walking", "where": "visit 2026-10-01, complaint"}
+    out = finalize(context(), load_reference(db), RuleResult(), {**ai("severe"), "severe_because": because}, [])
     assert out["severity"] == "severe"
+    assert out["severe_reasons"] == ['AI rated it severe: knee pain ("chest pain on walking", visit 2026-10-01, complaint)']
+
+
+def test_ai_severe_without_a_reason_is_a_concern_not_a_stop(db):
+    """03cf014c (2026-11-20): rated severe once with "no exercise-limiting complaint recorded"."""
+    out = finalize(context(), load_reference(db), RuleResult(), ai("severe"), [])
+    assert out["severity"] == "moderate" and not out["severe_reasons"]
+    assert any(c.startswith("The AI rated this case severe but gave no reason") for c in out["concerns"])
+
+
+def test_rules_severe_stays_severe_when_the_ai_severe_has_no_reason(db):
+    rules = RuleResult(findings=[Finding("heart_condition", "rules", "visit 2026-10-01, diagnosis", "IHD")])
+    out = finalize(context(), load_reference(db), rules, ai("severe"), [])
+    assert out["severity"] == "severe" and any("needs a doctor" in r for r in out["severe_reasons"])
 
 
 def test_no_reason_keeps_the_ai_severity(db):

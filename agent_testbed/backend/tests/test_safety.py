@@ -392,3 +392,13 @@ def test_finalize_shows_an_old_normal_reading_as_control_not_known(db):
     [dm] = finalize(ctx, load_reference(db), rules, None, [], _TODAY)["conditions"]
     assert dm["code"] == "diabetes_controlled"  # the same exercise rules as before
     assert dm["name"] == "Diabetes, control not known (no recent sugar reading)"
+
+
+def test_the_ais_raw_field_name_doesnt_repeat_a_rules_line(ref):
+    """069d26fe (2026-11-21): 'health history: "asthma"' and 'health_history: "asthma"' both shown."""
+    ctx = context(visits=[visit("2026-10-20", diagnosis="T2DM")])
+    rules = rule_findings(ctx, ref, TODAY)
+    rules.findings.append(Finding("diabetes_any", "rules", "health history", "diabetes"))
+    out = finalize(ctx, ref, rules, ai(), [Finding("diabetes_any", "ai", "health_history", "diabetes")], TODAY)
+    dm = next(c for c in out["conditions"] if c["code"] == "diabetes_controlled")
+    assert [e for e in dm["evidence"] if "diabetes\"" in e] == ['health history: "diabetes"']

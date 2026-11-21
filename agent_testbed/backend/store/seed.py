@@ -17,9 +17,10 @@ from pathlib import Path
 
 from sqlalchemy import text
 
+from store.cards import parse_leave_out
 from store import reference
 from store.db import SCHEMA, Base, engine, session
-from store.models import (AskQuestion, Condition, ConditionAlias, Exercise, ReadingRule, SafetyRule, TimeWindow,
+from store.models import (AskQuestion, Condition, ConditionCard, ConditionAlias, Exercise, ReadingRule, SafetyRule, TimeWindow,
                           WarningComplaint)
 
 log = logging.getLogger("store.seed")
@@ -57,7 +58,8 @@ def init_store() -> None:
     with engine.begin() as conn:
         conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"'))
     # Reference tables are rebuilt from their sources, so their columns follow the models.
-    for model in (SafetyRule, ReadingRule, ConditionAlias, WarningComplaint, TimeWindow, AskQuestion, Exercise, Condition):
+    for model in (SafetyRule, ReadingRule, ConditionAlias, WarningComplaint, TimeWindow, AskQuestion, ConditionCard,
+                  Exercise, Condition):
         model.__table__.drop(engine, checkfirst=True)
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
@@ -82,6 +84,32 @@ def init_store() -> None:
         db.add_all(TimeWindow(**w) for w in time_windows(conditions))
         db.add_all(AskQuestion(who=r["who"].strip(), question=r["question"].strip())
                    for r in _rows("ask_before_approving.csv") if r.get("question"))
+        db.add_all(ConditionCard(**c) for c in condition_cards(conditions))
+
+
+def condition_cards(conditions: dict) -> list[dict]:
+    """data/condition_cards.csv (fix 16), minus a card with an unknown
+    condition or reading."""
+    out = []
+    for r in _rows("condition_cards.csv"):
+        codes = [c.strip() for c in r["condition"].split("|") if c.strip()]
+        readings = [m for m in [(r.get("needs") or "").strip(),
+                                *[m.strip() for m in (r.get("counts_also") or "").split("|")]] if m]
+        if not (r.get("needs") or "").strip() and readings:  # "counts_also" with no "needs"
+            readings = ["?"]
+        bad_rule = any(prop not in EXERCISE_PROPERTIES or not values or not values <= EXERCISE_PROPERTIES[prop]
+                       for prop, values in parse_leave_out(r.get("if_missing")))
+        # bp_any, diabetes_any...: "present, control not decided yet" (the rules' markers)
+        if not codes or any(c not in conditions and c not in ALIAS_MARKERS for c in codes) \
+                or any(m not in READING_FIELDS for m in readings) or bad_rule:
+            log.warning("Condition card %r dropped: unknown condition, reading or exercise property", r["condition"])
+            continue
+        out.append({"codes": "|".join(codes), "needs": readings[0] if readings else "",
+                    "counts_also": "|".join(readings[1:]),
+                    **{k: (r.get(k) or "").strip()
+                       for k in ("if_missing", "missing_note", "ask", "advice", "stop_signs", "stop_reason")}})
+    log.info("Condition cards loaded: %d", len(out))
+    return out
 
 
 # Allowed values of the exercise properties the reading rules select on.
@@ -94,8 +122,8 @@ EXERCISE_PROPERTIES = {
 
 
 # The readings the rules can test, and the fields of each (store.plans.latest_readings).
-READING_FIELDS = {"bp": {"sys", "dia"}, "sugar": {"high", "low"}, "hb": {"value"}, "spo2": {"value"},
-                  "pulse": {"value"}}
+READING_FIELDS = {"bp": {"sys", "dia"}, "sugar": {"high", "low"}, "hba1c": {"value"}, "hb": {"value"}, "spo2": {"value"},
+                  "pulse": {"value"}, "tsh": {"value"}, "bmi": {"value"}}
 _TERM = re.compile(r"^\s*([a-z]+)\s*(>=|<=|>|<)\s*(\d+(?:\.\d+)?)\s*$")
 
 

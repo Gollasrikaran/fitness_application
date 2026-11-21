@@ -129,6 +129,32 @@ class WarningComplaint(Base):
     stops: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class ConditionCard(Base):
+    """A condition card (data/condition_cards.csv, fix 16): the reading a
+    condition needs, and what to do when it is missing. codes: condition
+    codes separated by "|"; needs: the reading (store.plans.READING_WINDOWS
+    gives its window); counts_also: other readings that count instead, "|";
+    if_missing: what to leave out while it is missing, "<exercise property>=
+    <value>|<value>", several separated by ";" (e.g. intensity=vigorous;
+    never an assumed reading);
+    missing_note: what the doctor sees about it; ask: the first item of
+    "Ask before approving"; advice: a
+    line for the patient; stop_signs: complaint phrases, "|", that send the
+    patient to a doctor while the reading is missing; stop_reason: the
+    severe reason ({date}, {complaint})."""
+    __tablename__ = "condition_cards"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    codes: Mapped[str] = mapped_column(String(256))
+    needs: Mapped[str] = mapped_column(String(16))
+    counts_also: Mapped[str] = mapped_column(String(64), default="")
+    if_missing: Mapped[str] = mapped_column(String(128), default="")
+    missing_note: Mapped[str] = mapped_column(Text, default="")
+    ask: Mapped[str] = mapped_column(Text, default="")
+    advice: Mapped[str] = mapped_column(Text, default="")
+    stop_signs: Mapped[str] = mapped_column(Text, default="")
+    stop_reason: Mapped[str] = mapped_column(Text, default="")
+
+
 class AskQuestion(Base):
     """A question the doctor should ask before approving a plan
     (data/ask_before_approving.csv, fix 11). who: "all", "age60",

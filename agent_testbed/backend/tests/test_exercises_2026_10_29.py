@@ -62,8 +62,10 @@ def test_reranked_conditions_put_the_research_backed_exercises_first(db):
 
 
 def test_diabetes_breath_holding_exercises_carry_the_breathing_note(db):
+    # A normal sugar reading too: with none, the diabetes card (fix 16) treats it as 250 (no Running).
+    readings = {**NORMAL, "sugar": {"high": 120.0, "low": 120.0, "date": "2026-10-20"}}
     for code in ("diabetes_controlled", "prediabetes"):
-        by_type = {c["activity_type"]: c for c in plans.candidates(db, [code], age=50, bmi=24, readings=NORMAL)[0]}
+        by_type = {c["activity_type"]: c for c in plans.candidates(db, [code], age=50, bmi=24, readings=readings)[0]}
         for kind in ("wall_sit", "neck_isometric", "glute_bridge", "dead_bug"):
             assert by_type[kind]["verdict"] == "modify" and "hold your breath" in by_type[kind]["notes"], (code, kind)
         assert by_type["running"]["verdict"] == "modify", code

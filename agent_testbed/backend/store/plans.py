@@ -31,6 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from store import cards as condition_cards
 from store.models import Assessment, Condition, Exercise, Plan, PlanProposal, ReadingRule, SafetyRule, TimeWindow
 
 # PROVISIONAL thresholds so we can build; the doctor confirms or replaces them.
@@ -48,22 +49,22 @@ HAND_CODES = {"hand_pain", "carpal_tunnel"}
 # others are left out (they repeat it). Marching is walking indoors.
 CORE_AEROBIC = ("walk", "march_in_place", "seated_march")
 
-# Which reading counts: the latest, if within its window. A patient with BP
-# and no recent BP reading is treated as 140/90; for the other readings no
-# reading means no rule.
+# Which reading counts: the latest, if within its window. No recent reading
+# means no reading rule; what a missing reading means for a condition is on
+# its card (data/condition_cards.csv, fix 16): never an assumed number.
 READING_DAYS = 90
 # Each reading's window (2026-11-13, POC; data/time_windows.csv, rows
 # "reading", overrides these): SpO2 and pulse change within days (a fever
 # lowers SpO2 and raises the pulse), BP and sugar over weeks, Hb over months.
 # The same for a vital or a lab result from an uploaded report.
-READING_WINDOWS = {"bp": 90, "sugar": 90, "hb": 180, "spo2": 30, "pulse": 30}
+READING_WINDOWS = {"bp": 90, "sugar": 90, "hba1c": 90, "hb": 180, "spo2": 30, "pulse": 30, "tsh": 90}
 # The doctor may include older readings when generating a plan. An older
 # reading can only make the plan stricter: the rules only ever rule things
-# out, and an old BP reading counts only if high (else a BP patient keeps
-# the assumed 140/90).
+# out, and an old BP reading counts only if high (else BP stays not known:
+# the BP card's leave-out applies).
 READING_DAY_CHOICES = (90, 180, 365)
 BP_CODES = {"bp_controlled", "high_bp", "bp_any"}
-ASSUMED_BP = {"sys": 140.0, "dia": 90.0, "date": None, "assumed": True}
+BP_TARGET = (140.0, 90.0)  # at or above: "above target" (the 140-159/90-99 band of data/reading_rules.csv)
 
 
 # ── Reading ─────────────────────────────────────────────────────────────────
@@ -411,10 +412,11 @@ def pending_superseded(db: Session, patient_id: str) -> None:
 # ── Rules by reading (BP, sugar, Hb, SpO2, resting pulse) ────────────────────
 
 # Readings outside these ranges are typing errors, not readings, and are skipped.
-_PLAUSIBLE = {"sugar": (20, 800), "hb": (2, 25), "spo2": (50, 100), "pulse": (25, 250)}
-_VITAL_KEYS = {"sugar": ("sugar_mg_dl", "fasting_sugar_mg_dl", "nonfasting_sugar_mg_dl"), "hb": ("hb",),
-               "spo2": ("spo2",), "pulse": ("pulse",)}
-_UNITS = {"sugar": " mg/dL", "hb": " g/dL", "spo2": "%", "pulse": "/min"}
+_PLAUSIBLE = {"sugar": (20, 800), "hba1c": (3, 20), "hb": (2, 25), "spo2": (50, 100), "pulse": (25, 250),
+              "tsh": (0.001, 200)}
+_VITAL_KEYS = {"sugar": ("sugar_mg_dl", "fasting_sugar_mg_dl", "nonfasting_sugar_mg_dl"), "hba1c": ("hba1c",), "hb": ("hb",),
+               "spo2": ("spo2",), "pulse": ("pulse",), "tsh": ("tsh",)}
+_UNITS = {"sugar": " mg/dL", "hba1c": "%", "hb": " g/dL", "spo2": "%", "pulse": "/min", "tsh": " mIU/L"}
 _OPS = {">=": operator.ge, ">": operator.gt, "<=": operator.le, "<": operator.lt}
 
 
@@ -482,7 +484,7 @@ def latest_bp(vitals: list[dict], today: date, days: int = READING_DAYS, windows
     if not recent:
         if dated:
             v, sys_, dia = dated[0][1]
-            if _age(v, today) <= look_back and (sys_ >= ASSUMED_BP["sys"] or dia >= ASSUMED_BP["dia"]):
+            if _age(v, today) <= look_back and (sys_ >= BP_TARGET[0] or dia >= BP_TARGET[1]):
                 return _dated({"sys": sys_, "dia": dia}, v, today, own)
         return None
     newest = recent[0][1]
@@ -523,6 +525,13 @@ def latest_readings(vitals: list[dict], today: date, days: int = READING_DAYS, w
             **{m: _latest_value(vitals, today, m, days, windows) for m in _VITAL_KEYS}}
 
 
+def bmi_reading(context: dict) -> dict | None:
+    """The BMI the rules use (latest weight and height, any date) as a reading
+    for the condition cards (fix 16, obesity): {"value", "date"}, or None."""
+    body = context.get("body") or {}
+    return {"value": body["bmi"], "date": str(body.get("measured_on") or "")[:10] or None} if body.get("bmi") else None
+
+
 def reading_text(metric: str, r: dict) -> str:
     """A reading as the rules' notes show it, e.g. "150/95 on 2026-10-12"."""
     if metric == "bp":
@@ -531,8 +540,6 @@ def reading_text(metric: str, r: dict) -> str:
         value = f"{r['high']:g}" if r["high"] == r["low"] else f"{r['low']:g}-{r['high']:g}"
     else:
         value = f"{r['value']:g}"
-    if r.get("assumed"):
-        return f"{value} (no reading in the last {READING_DAYS} days, so treated as this)"
     if r.get("count", 1) > 1:
         return f"{value}{_UNITS.get(metric, '')} (average of {r['count']} readings, {r['from']} to {r['date']})"
     return f"{value}{_UNITS.get(metric, '')} on {r['date']}"
@@ -541,14 +548,21 @@ def reading_text(metric: str, r: dict) -> str:
 def reading_limits(db: Session, codes: list[str], readings: dict | None) -> tuple[dict[str, str], list[str]]:
     """What the patient's readings rule out: ({activity_type: why}, a line per
     rule that applies). Rules add up (a higher band also gets the lower
-    bands'). No recent reading: no rule, except BP for a patient with BP,
-    treated as 140/90."""
+    bands'). No recent reading: no reading rule; a condition card's
+    leave-out applies while its reading is not known (fix 16: diabetes with
+    no sugar or HbA1c: no vigorous; BP with no BP: no holding, no vigorous)."""
     readings = dict(readings or {})
-    if readings.get("bp") is None and set(codes) & BP_CODES:
-        readings["bp"] = ASSUMED_BP
     exercises = list(db.scalars(select(Exercise)))
     blocked: dict[str, str] = {}
     lines = []
+    # Fix 16: a condition's reading is missing → not known (no number is assumed);
+    # its card says what to leave out until a reading arrives.
+    for card in condition_cards.missing(condition_cards.load(db), codes, readings):
+        if rules := condition_cards.leave_out(card):
+            lines.append(card.missing_note)
+            for e in exercises:
+                if any(getattr(e, prop) in values for prop, values in rules):
+                    blocked.setdefault(e.activity_type, card.missing_note)
     for r in db.scalars(select(ReadingRule).order_by(ReadingRule.id)):
         reading = readings.get(r.metric)
         if not reading or not any(_OPS[op](reading[field], limit) for field, op, limit in r.terms):

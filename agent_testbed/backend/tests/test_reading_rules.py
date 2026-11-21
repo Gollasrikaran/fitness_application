@@ -1,6 +1,7 @@
 """Rules by BP reading (step 4, decided 2026-10-28): the latest reading within
 90 days, the stricter of systolic and diastolic, bands that add up; a patient
-with BP and no recent reading is treated as 140/90. AI and rules drafts never
+with BP and no recent reading: BP not known, holding and vigorous exercises
+left out (the BP card, fix 16; until 2026-11-21 "treated as 140/90"). AI and rules drafts never
 hold a ruled-out exercise; the doctor only gets a warning."""
 from datetime import date
 
@@ -78,9 +79,12 @@ def test_180_band_no_exercise_plan(db):
     assert kinds == set() and any("180/110 or above" in line for line in lines)
 
 
-def test_no_recent_reading_with_bp_is_treated_as_140_90(db):
+def test_no_recent_reading_with_bp_is_not_known_with_no_number(db):
     kinds, lines = allowed(db, None)
-    assert "wall_sit" not in kinds and any("no reading in the last 90 days" in line for line in lines)
+    assert "wall_sit" not in kinds and "running" not in kinds
+    assert lines == ["BP not known (no BP reading in the last 90 days): holding and vigorous exercises left out "
+                     "until a reading is available. Left out: Running, Neck Hold, Wall Sit."]
+    assert not any("140/90" in line or "treated as" in line for line in lines)
 
 
 def test_no_reading_without_bp_changes_nothing(db):
@@ -174,7 +178,8 @@ def test_latest_readings_reads_every_metric():
                "hb": 11.2, "spo2": 97, "pulse": 88},
               {"date": date(2026, 9, 1), "hb": 7.0}]
     assert plans.latest_readings(vitals, TODAY) == {
-        "bp": bp(130, 85), "sugar": sugar(260, 110), "hb": one(11.2), "spo2": one(97), "pulse": one(88)}
+        "bp": bp(130, 85), "sugar": sugar(260, 110), "hba1c": None, "hb": one(11.2), "spo2": one(97),
+        "pulse": one(88), "tsh": None}
 
 
 def test_latest_readings_skip_typing_errors_and_old_visits():
@@ -290,7 +295,7 @@ def test_the_doctor_can_include_older_readings():
 
 
 def test_an_older_bp_counts_only_if_high():
-    """A normal old BP must not replace the assumed 140/90 of a BP patient."""
+    """A normal old BP must not count: BP stays not known (the BP card's leave-out applies)."""
     normal = [{"date": date(2026, 6, 1), "bp": "118/75"}]
     high = [{"date": date(2026, 6, 1), "bp": "165/100"}]
     assert plans.latest_readings(normal, TODAY, days=365)["bp"] is None

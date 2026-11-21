@@ -23,6 +23,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from agent.profile import build_profile, profile_text
 from agent.conditions import Finding, RuleResult, has_phrase, is_recent, load_reference, rule_findings, words
 from agent.llm import MODEL, ask_structured
 from agent.prompts import ASSESS
@@ -42,11 +43,18 @@ class AIFinding(BaseModel):
     where: str = Field(description='Visit date and field, e.g. "visit 2026-10-10, diagnosis"')
 
 
+class SevereReason(BaseModel):
+    quote: str = Field(description="Words copied exactly from PATIENT_RECORD that make the case severe")
+    where: str = Field(description='Visit date and field, e.g. "visit 2026-10-10, complaint"')
+
+
 class AIAssessment(BaseModel):
     conditions: list[AIFinding]
     problem: str
     body_area: str
     severity: Literal["mild", "moderate", "severe"]
+    severe_because: SevereReason | None = Field(default=None, description="Required when severity is severe; "
+                                                "null otherwise")
     concerns: list[str] = Field(default_factory=list)
     medicine_notes: list[str] = Field(default_factory=list, description="One item per medicine on latest_prescription "
                                       "that changes exercise: '<medicine>: <effect>'; empty if none does")
@@ -128,9 +136,11 @@ def older_complaints(context: dict, today: date | None, days: int | None) -> lis
 
 
 def _record(context: dict, today: date | None = None, medicine_days: int | None = None,
-            complaint_days: int | None = None) -> dict:
-    """What the AI reads: the clinical facts only."""
+            complaint_days: int | None = None, windows: dict | None = None) -> dict:
+    """What the AI reads: the clinical facts only. `readings`: every reading
+    with its status in words (fix 16a), so a missing one is never guessed."""
     return {"patient": {k: context["patient"][k] for k in ("age", "sex")}, "body": context["body"],
+            "readings": profile_text(build_profile(context, today, windows)),
             "latest_prescription": _latest_prescription(context, today, medicine_days),
             "recorded_conditions": context["conditions"]["doctor_recorded"],
             "condition_list": context["conditions"]["long_term_conditions"],
@@ -229,12 +239,19 @@ def _too_old(f: AIFinding, ref, today: date | None) -> int | None:
     return days if days is not None and not is_recent(m[0], today, days) else None
 
 
+def _quotable(record: dict) -> dict:
+    """The record an AI quote must come from: without `readings`, our own
+    summary of the readings (fix 16a), which isn't the clinic's words
+    (2026-11-21: the AI quoted "BMI: 31.2" from it as evidence for obesity)."""
+    return {k: v for k, v in record.items() if k != "readings"}
+
+
 def _check(ai: AIAssessment, ref, record: dict, today: date | None = None) -> tuple[list[Finding], list[dict], list[str]]:
     """Keep AI findings with a known code and a quote that is really in the
     record, within the code's time window (data/time_windows.csv). Returns
     (kept, dropped, concerns): an AI "not listed" finding becomes a concern
     for the doctor, not a reason on its own to stop the plan."""
-    record_words = words(" | ".join(_strings(record)))
+    record_words = words(" | ".join(_strings(_quotable(record))))
     kept, dropped, concerns = [], [], []
     for f in ai.conditions:
         if (f.code not in ref.conditions and f.code not in ("bp_any", "diabetes_any", "asthma_any")) \
@@ -250,6 +267,19 @@ def _check(ai: AIAssessment, ref, record: dict, today: date | None = None) -> tu
             code = f.code if _SAYS_UNCONTROLLED.search(f.quote) else _FLAGS_DECIDE.get(f.code, f.code)
             kept.append(Finding(code, "ai", f.where, f.quote, "complaint" in f.where.lower()))
     return kept, dropped, concerns
+
+
+def checked_severe(ai: AIAssessment, record: dict) -> dict | None:
+    """The AI's reason for "severe", kept only if its quote is really in the
+    record (fix 15, 2026-11-21: 03cf014c was rated severe once with no
+    reason). None: no reason, or one not found; routing.finalize() then
+    shows the rating as a concern instead of a stop."""
+    because = ai.severe_because
+    if ai.severity != "severe" or because is None or not because.quote.strip():
+        return None
+    if not has_phrase(words(" | ".join(_strings(_quotable(record)))), words(because.quote)):
+        return None
+    return because.model_dump()
 
 # The AI's free text must not say whether BP, sugar or asthma is under control:
 # the rules decide that, and the conditions list shows it. The prompt says so,
@@ -325,22 +355,23 @@ def run_assessment(patient_id: str, doctor_id: str, today: date | None = None,
     with session() as db:
         ref = load_reference(db)
     rules = rule_findings(context, ref, today)
-    record = _record(context, today, ref.medicine_days(), ref.complaint_days())
-
     windows = {m: ref.windows.get((m, "reading")) or d for m, d in plan_store.READING_WINDOWS.items()}
+    record = _record(context, today, ref.medicine_days(), ref.complaint_days(), windows)
     readings = plan_store.latest_readings(context["vitals_recent"], today, reading_days, windows)
+    readings["bmi"] = plan_store.bmi_reading(context)  # for the obesity card (fix 16)
 
 
-    ai, ai_findings, dropped, unlisted, shown = None, [], [], [], {}
+    ai, checked, ai_findings, dropped, unlisted, shown = None, None, [], [], [], {}
     try:
         answer = _ask_ai(record, ref, rules, today, clinic_flags(context, today, ref.flag_days()))
         ai_findings, dropped, unlisted = _check(answer, ref, record, today)
         ai = answer.model_dump()  # kept as the AI wrote it, for audit (ai_output)
+        checked = {**ai, "severe_because": checked_severe(answer, record)}  # what the rules may trust
         shown = shown_text(answer)
     except Exception as exc:  # the rules' result stands on its own
         log.error("Assessment AI call failed for patient %s: %s", patient_id, exc)
 
-    result = finalize(context, ref, rules, ai, ai_findings, today)
+    result = finalize(context, ref, rules, checked, ai_findings, today)
     with session() as db:
         saved = Assessment(
             patient_id=patient_id, doctor_id=doctor_id, codes=result["codes"], conditions=result["conditions"],

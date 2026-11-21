@@ -28,6 +28,7 @@ from datetime import date, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from store import cards as condition_cards
 from store.models import Condition, ConditionAlias, TimeWindow, WarningComplaint
 
 RECENT_DAYS = 183  # default: chief complaints older than about 6 months may have resolved (data/time_windows.csv)
@@ -42,6 +43,7 @@ class Reference:
     warnings: list[WarningComplaint]
     # (what, counts_from) -> days, None = no limit (data/time_windows.csv)
     windows: dict[tuple[str, str], int | None] = field(default_factory=dict)
+    cards: list = field(default_factory=list)  # store.models.ConditionCard (fix 16)
 
     def complaint_days(self, code: str | None = None) -> int:
         """How long a complaint counts: the condition's own complaint row, else
@@ -95,7 +97,8 @@ def load_reference(db: Session) -> Reference:
                     for c in db.scalars(select(Condition).order_by(Condition.display_order))},
         aliases=list(db.scalars(select(ConditionAlias))),
         warnings=list(db.scalars(select(WarningComplaint))),
-        windows={(w.what, w.counts_from): w.days for w in db.scalars(select(TimeWindow))})
+        windows={(w.what, w.counts_from): w.days for w in db.scalars(select(TimeWindow))},
+        cards=condition_cards.load(db))
 
 
 def words(text: str) -> list[str]:

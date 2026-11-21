@@ -14,8 +14,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from store.db import SCHEMA, Base
-from store.models import AskQuestion, Condition, Exercise, ReadingRule, SafetyRule
-from store.seed import _from_csv, _rows, reading_rules
+from store.models import AskQuestion, Condition, ConditionCard, Exercise, ReadingRule, SafetyRule
+from store.seed import _from_csv, _rows, condition_cards, reading_rules
 
 
 @pytest.fixture
@@ -30,5 +30,6 @@ def db():
         s.add_all(SafetyRule(**r) for r in rules.values())
         s.add_all(ReadingRule(**r) for r in reading_rules())
         s.add_all(AskQuestion(who=r["who"], question=r["question"]) for r in _rows("ask_before_approving.csv"))
+        s.add_all(ConditionCard(**c) for c in condition_cards(conditions))
         s.flush()
         yield s

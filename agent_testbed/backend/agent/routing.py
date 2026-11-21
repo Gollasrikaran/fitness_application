@@ -13,8 +13,10 @@ import re
 from agent.conditions import Finding, Reference, RuleResult, has_phrase, words
 from datetime import date
 
-from agent.conditions import is_recent
-from store.plans import (ASSUMED_BP, HIGH_BMI, READING_WINDOWS, SEVERE_THIN_BMI, UNDERWEIGHT_BMI, bp_of, latest_bp,
+from agent.conditions import RECENT_DAYS, is_recent
+from agent.profile import pulse_concerns, weight_concerns
+from store import cards as condition_cards
+from store.plans import (BP_TARGET, HIGH_BMI, READING_WINDOWS, SEVERE_THIN_BMI, UNDERWEIGHT_BMI, bp_of, latest_bp,
                          latest_readings, reading_text)
 
 
@@ -187,7 +189,7 @@ def _bp_control(context: dict, ref: Reference | None, today: date | None) -> tup
         return None, f"only one BP reading in the last {days} days ({text}), so whether it is under control is not known", \
             f"BP, control not known (one reading in {days} days: {s:g}/{d:g})"
     readings = "; ".join(bp["readings"])
-    if s >= ASSUMED_BP["sys"] or d >= ASSUMED_BP["dia"]:
+    if s >= BP_TARGET[0] or d >= BP_TARGET[1]:
         return False, f"BP {text}: above the 140/90 target, below 160/100 ({readings})", \
             f"BP above target (average {s:g}/{d:g} of {bp['count']} readings)"
     return False, f"BP {text}: below 140/90 ({readings})", None
@@ -340,7 +342,10 @@ def _resolve_thyroid(findings: list[Finding], context: dict, ref: Reference | No
 # The AI sometimes names the record's raw fields in `where` ("visit 2026-10-01,
 # diagnosis_provisional"): shown as the rules word them.
 _WHERE_WORDS = {"diagnosis_provisional": "diagnosis", "diagnosis_confirmed": "diagnosis",
-                "recorded_conditions": "doctor recorded", "chief_complaint": "complaint"}
+                "recorded_conditions": "doctor recorded", "chief_complaint": "complaint",
+                # 069d26fe (2026-11-21): "health_history" beside the rules' "health history"
+                "health_history": "health history", "history_other": "other history",
+                "condition_list": "condition list", "older_complaints": "complaint"}
 _WHERE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -372,6 +377,26 @@ def _same_evidence(where: str, quote: str, other_where: str, other_quote: str) -
     # Word by word, as the quote check reads them: "HTN,DM" and "HTN-DM" are the same words.
     a, b = words(quote), words(other_quote)
     return bool(a and b) and (has_phrase(a, b) or has_phrase(b, a))
+
+
+def _card_stops(context: dict, ref: Reference | None, codes: list[str], today: date | None) -> list[str]:
+    """Fix 16 (condition cards): while a condition's reading is missing, a
+    sign in a recent complaint sends the patient to a doctor (diabetes with
+    no sugar or HbA1c reading: thirst, passing urine often)."""
+    if ref is None or not ref.cards or today is None:
+        return []
+    windows = {m: ref.windows.get((m, "reading")) or d for m, d in READING_WINDOWS.items()}
+    vitals = context.get("vitals_recent") or [{**v.get("vitals", {}), "date": v["date"]} for v in context["visits"]]
+    readings = latest_readings(vitals, today, windows=windows)
+    out = []
+    for card in condition_cards.missing(ref.cards, codes, readings):
+        signs = [words(s) for s in condition_cards.stop_signs(card)]
+        for v in context.get("visits_all") or context.get("visits") or []:
+            complaint, day = v.get("complaint"), v.get("date")
+            if complaint and day and is_recent(day, today, ref.complaint_days())                     and any(has_phrase(words(complaint), s) for s in signs):
+                out.append(card.stop_reason.format(date=str(day)[:10], complaint=complaint.strip()))
+                break
+    return out
 
 
 def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
@@ -456,14 +481,28 @@ def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
     thin_reasons, thin_concerns = _underweight(context)
     reasons += thin_reasons
     concerns += thin_concerns + _height_concerns(context) + _short_illness_concerns(context) + _low_bp_concerns(context)
+    # Fix 16a (2026-11-21): a weight that jumps and comes back; a fast pulse at several visits.
+    concerns += weight_concerns(context) + pulse_concerns(context, today or context.get("as_of"),
+                                                         ref.complaint_days() if ref else RECENT_DAYS)
     # Left out as older than their time window (data/time_windows.csv): the doctor still sees them.
     concerns += [f"Not counted, too old: {line}" for line in rules.expired]
     if ai is None and not conditions:
         reasons.append("Assessment incomplete: the AI was unavailable and the rules found no condition")
-    if ai is not None and ai["severity"] == "severe":
-        reasons.append(f"AI rated it severe: {ai['problem']}")
+    reasons += _card_stops(context, ref, list(grouped), today or context.get("as_of"))
+    ai_severity = ai["severity"] if ai is not None else "moderate"
+    if ai_severity == "severe":
+        # Fix 15 (2026-11-21): an AI "severe" stops the AI draft only with a reason
+        # quoted from the record (checked in agent/assess.py → checked_severe());
+        # without one it is a concern for the doctor. Rule-based reasons never change.
+        because = ai.get("severe_because")
+        if because:
+            reasons.append(f"AI rated it severe: {ai['problem']} (\"{because['quote']}\", {because['where']})")
+        else:
+            concerns.append(f"The AI rated this case severe but gave no reason found in the record: "
+                            f"{ai['problem']}. Please check.")
+            ai_severity = "moderate"
 
     reasons = list(dict.fromkeys(reasons))  # the clinic can hold the same flag twice
-    severity = "severe" if reasons else (ai["severity"] if ai is not None else "moderate")
+    severity = "severe" if reasons else ai_severity
     return {"codes": [g["code"] for g in conditions] or ["none"], "conditions": conditions,
             "severity": severity, "severe_reasons": reasons, "concerns": list(dict.fromkeys(concerns))}

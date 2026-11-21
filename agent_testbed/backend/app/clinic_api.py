@@ -139,6 +139,7 @@ def followup_counts(entries: list[dict]) -> dict | None:
 
 # Lab results the reading rules use -> our vitals_json keys, with the unit
 # they must be in. "Unverified" results are listed but never used by the rules.
+_TSH_UNITS = ("miu/l", "uiu/ml", "\u00b5iu/ml", "\u03bciu/ml")  # all the same number (not mIU/mL: 1000 times more)
 _LAB_KEYS = {"haemoglobin": ("hb", "g/dl"), "hemoglobin": ("hb", "g/dl"), "hb": ("hb", "g/dl"),
              "fasting blood sugar": ("fasting_sugar_mg_dl", "mg/dl"), "fbs": ("fasting_sugar_mg_dl", "mg/dl"),
              "fasting glucose": ("fasting_sugar_mg_dl", "mg/dl"), "fasting plasma glucose": ("fasting_sugar_mg_dl", "mg/dl"),
@@ -151,7 +152,15 @@ _LAB_KEYS = {"haemoglobin": ("hb", "g/dl"), "hemoglobin": ("hb", "g/dl"), "hb": 
              "blood sugar random": ("nonfasting_sugar_mg_dl", "mg/dl"),
              "random blood glucose": ("nonfasting_sugar_mg_dl", "mg/dl"),
              "blood sugar fasting": ("fasting_sugar_mg_dl", "mg/dl"),
-             "fasting blood glucose": ("fasting_sugar_mg_dl", "mg/dl")}
+             "fasting blood glucose": ("fasting_sugar_mg_dl", "mg/dl"),
+             # HbA1c (fix 16a, 2026-11-21): 016e4c77's report had "HbA1c 7.6%", and it wasn't read.
+             "hba1c": ("hba1c", "%"), "hb a1c": ("hba1c", "%"), "a1c": ("hba1c", "%"),
+             "glycated haemoglobin": ("hba1c", "%"), "glycated hemoglobin": ("hba1c", "%"),
+             "glycosylated haemoglobin": ("hba1c", "%"), "glycosylated hemoglobin": ("hba1c", "%"),
+             # TSH (thyroid card, fix 16, 2026-11-21). mIU/L and uIU/mL are the same number.
+             "tsh": ("tsh", _TSH_UNITS), "s. tsh": ("tsh", _TSH_UNITS), "serum tsh": ("tsh", _TSH_UNITS),
+             "thyroid stimulating hormone": ("tsh", _TSH_UNITS), "tsh (ultrasensitive)": ("tsh", _TSH_UNITS),
+             "ultrasensitive tsh": ("tsh", _TSH_UNITS)}
 
 
 def lab_readings(labs: list[dict]) -> dict:
@@ -161,7 +170,8 @@ def lab_readings(labs: list[dict]) -> dict:
     for lab in labs:
         key, unit = _LAB_KEYS.get(lab["name"].strip().lower(), (None, None))
         m = re.match(r"\s*(\d+(?:\.\d+)?)\s*(\S*)", lab["value"])
-        if key is None or not m or m[2].lower() != unit or "unverified" in str(lab["status"]).lower():
+        units = unit if isinstance(unit, tuple) else (unit,)
+        if key is None or not m or m[2].lower() not in units or "unverified" in str(lab["status"]).lower():
             continue
         value = float(m[1])
         out[key] = min(out.get(key, value), value) if key == "hb" else max(out.get(key, value), value)
