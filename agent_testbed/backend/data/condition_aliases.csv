@@ -206,3 +206,14 @@ text,goitre,thyroid_any,type not recorded: the rules decide (research/THYROID.md
 text,goiter,thyroid_any,type not recorded: the rules decide (research/THYROID.md)
 text,thyroiditis,thyroid_any,type not recorded: the rules decide (research/THYROID.md)
 text,thyroid nodule,thyroid_any,type not recorded: the rules decide (research/THYROID.md)
+text,diabetic foot,diabetes_any|diabetes_complication,"both codes: the longer phrase would otherwise hide ""diabetic"" (fix 16 item 8, research/DIABETES.md §4)"
+text,foot ulcer,diabetes_complication,no weight-bearing until healed: a doctor writes the plan (fix 16 item 8)
+text,ulcer foot,diabetes_complication,no weight-bearing until healed: a doctor writes the plan (fix 16 item 8)
+text,gangrene,diabetes_complication,a doctor writes the plan (fix 16 item 8)
+text,gangrenous,diabetes_complication,a doctor writes the plan (fix 16 item 8)
+text,retinopathy,diabetes_complication,"eye damage: a doctor writes the plan. Bare ""DR"" left out on purpose: it also means doctor (fix 16 item 8)"
+text,npdr,diabetes_complication,non-proliferative diabetic retinopathy (fix 16 item 8)
+text,pdr,diabetes_complication,proliferative diabetic retinopathy (fix 16 item 8)
+text,dpn,neurological,diabetic peripheral neuropathy: like neuropathy (fix 16 item 8)
+text,burning feet,neurological,"nerve damage in the feet, like neuropathy (fix 16 item 8)"
+text,burning foot,neurological,"nerve damage in the feet, like neuropathy (fix 16 item 8)"

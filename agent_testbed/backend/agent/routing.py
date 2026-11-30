@@ -34,6 +34,12 @@ ASTHMA_SPO2_BELOW = 94
 DIZZINESS = "Dizziness"
 DIZZINESS_STOP_AGE = 60
 DIZZINESS_STOP_CODES = {"bp_controlled", "high_bp", "diabetes_controlled", "diabetes", "heart_condition"}
+# Blurred vision stops an AI draft only with diabetes: high sugar or eye damage
+# (retinopathy: no vigorous exercise, straining or breath-holding;
+# research/DIABETES.md). Anyone else: a concern the doctor sees (fix 16
+# item 9, option D, 2026-11-30; POC, not clinically reviewed).
+BLURRED_VISION = "Blurred vision"
+BLURRED_VISION_STOP_CODES = {"diabetes_controlled", "diabetes", "diabetes_complication"}
 # Low BP (2026-11-13, provisional; QUESTIONS_FOR_DOCTOR.md 5.4): a reading
 # below 90/60 limits the plan (data/reading_rules.csv); the clinic's LOW
 # flags and a "hypotension" diagnosis are concerns the doctor sees.
@@ -219,10 +225,30 @@ def _resolve_markers(findings: list[Finding], context: dict, ref: Reference | No
         for f in findings:
             if f.code == "diabetes_any":
                 f.code = "diabetes" if bad else "diabetes_controlled"
-        notes.append(("diabetes" if bad else "diabetes_controlled", why))
+        hba1c, hba1c_line = _hba1c(context, ref, today)
+        notes.append(("diabetes" if bad else "diabetes_controlled", why + (f"; {hba1c_line}" if hba1c_line else "")))
         if bad is None:
-            names["diabetes_controlled"] = _UNKNOWN_NAME["diabetes_controlled"]
+            names["diabetes_controlled"] = (f"Diabetes, HbA1c {reading_text('hba1c', hba1c)} (no recent sugar reading)"
+                                            if hba1c else _UNKNOWN_NAME["diabetes_controlled"])
     return notes, names
+
+
+def _hba1c(context: dict, ref: Reference | None, today: date | None) -> tuple[dict | None, str | None]:
+    """The latest HbA1c (from a lab report) for the diabetes name and evidence
+    (fix 16 item 10, option A, 2026-11-30: wording only, no rule; the HbA1c
+    10%+ limit is a reading rule and the diabetes card already counts it).
+    Returns (the HbA1c within its window or None, an evidence line or None);
+    an older one is only mentioned as too old."""
+    if today is None:
+        return None, None
+    vitals = context.get("vitals_recent") or [{**v.get("vitals", {}), "date": v["date"]} for v in context["visits"]]
+    days = (ref.windows.get(("hba1c", "reading")) if ref else None) or READING_WINDOWS["hba1c"]
+    r = latest_readings(vitals, today, days=10 ** 5, windows={"hba1c": days})["hba1c"]
+    if r is None:
+        return None, None
+    if r.get("older"):
+        return None, f"HbA1c {reading_text('hba1c', r)} is older than its {days}-day window, so it is not used"
+    return r, f"HbA1c {reading_text('hba1c', r)} (lab report, within {days} days)"
 
 
 def _latest_spo2(visits: list[dict], today: date | None = None, days: int | None = None
@@ -476,6 +502,8 @@ def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
         elif w["label"] == DIZZINESS and not dizziness_stops:
             concerns.append(f"{line}. Not a stop on its own: under 60, with no BP, diabetes or heart condition. "
                             "Please check it has passed.")
+        elif w["label"] == BLURRED_VISION and not BLURRED_VISION_STOP_CODES & set(grouped):
+            concerns.append(f"{line}. Not a stop on its own: no diabetes. Please ask about it before approving.")
         else:
             reasons.append(line)
     thin_reasons, thin_concerns = _underweight(context)
