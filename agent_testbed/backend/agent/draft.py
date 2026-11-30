@@ -215,7 +215,10 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     """Save and return the draft for one assessment. `patient` is
     {age, sex, bmi, record, ...}."""
     codes = assessment["codes"]
-    names = plan_store.condition_names(db, codes)
+    # The names as the rules decided them ("Diabetes, control not known …", "BP above target …"),
+    # not the conditions' plain names ("Sugar under control"): fix 16 follow-up 11, 2026-11-30.
+    decided = {c["code"]: c["name"] for c in assessment.get("conditions") or [] if c.get("name")}
+    names = {**plan_store.condition_names(db, codes), **decided}
     label = ", ".join(names.get(c, c) for c in codes)
     current = plan_store.latest_plan(db, patient_id)
     plan_store.pending_superseded(db, patient_id)
