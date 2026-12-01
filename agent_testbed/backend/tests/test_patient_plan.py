@@ -146,7 +146,7 @@ def test_the_draft_says_when_walking_starts_below_the_research_dose(db):
     from agent.draft import build_draft
     from tests.test_draft import PATIENT, ai_picking, assessment
     p = build_draft(db, "p9", assessment(["bp_controlled"]), PATIENT, ask_ai=ai_picking("walk"))
-    assert "Walking starts at 50 minutes a week; the research benefits are seen at about 150." in p.reason
+    assert "Dose: walking starts at 50 minutes a week, building to about 150" in p.reason
     assert all(x["days_per_week"] for x in p.exercises)
 
 

@@ -127,6 +127,18 @@ function readingsText(readings) {
   return [...seen, none].filter(Boolean).join(" · ") + extra;
 }
 
+// A text of lines as a bulleted list (fix 17 B): one bullet per line, any leading "- " dropped.
+function Bullets({ text }) {
+  const lines = (text || "").split("\n").map((l) => l.replace(/^\s*-\s+/, "").trim()).filter(Boolean);
+  return (
+    <ul>
+      {lines.map((l, i) => (
+        <li key={i}>{l}</li>
+      ))}
+    </ul>
+  );
+}
+
 function AssessmentView({ a }) {
   return (
     <div className="assessment">
@@ -243,10 +255,18 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
       {p.source === "doctor" ? (
         <p className="small">No AI draft for this patient. Add exercises below and write the instructions.</p>
       ) : (
-        <details className="small">
-          <summary>Why this draft</summary>
-          <p className="pre">{p.reason}</p>
-        </details>
+        // Fix 17 B (2026-12-01): the summary open, one bullet per line like "Ask before approving";
+        // the full rule lines folded under "Details".
+        <div className="small">
+          <strong>Why this draft</strong>
+          <Bullets text={p.reason} />
+          {p.reason_details && (
+            <details>
+              <summary>Details</summary>
+              <Bullets text={p.reason_details} />
+            </details>
+          )}
+        </div>
       )}
       {p.changes.length > 0 && (
         <table className="small">

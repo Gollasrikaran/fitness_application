@@ -143,7 +143,7 @@ def proposal_dict(p: PlanProposal | None, full: bool = False) -> dict | None:
         out |= {"instructions": p.instructions, "exercises": p.exercises, "changes": p.changes,
                 "minutes_per_week": minutes_per_week(p.exercises),
                 "ask_first": p.ask_first or [],
-                "reason": p.reason, "conditions": p.conditions, "patient_note": p.patient_note,
+                "reason": p.reason, "reason_details": p.reason_details or "", "conditions": p.conditions, "patient_note": p.patient_note,
                 "review_note": p.review_note}
     return out
 
@@ -197,6 +197,28 @@ def candidates(db: Session, codes: list[str], age: int | None,
     """Every exercise allowed for this patient, most suitable first, at its
     starting dose; and a line per provisional profile rule that changed them.
     Entries: {activity_type, name, unit, sets, amount, notes, verdict}."""
+    out, rules, _ = candidates_detail(db, codes, age, bmi, readings)
+    return out, rules
+
+
+def candidates_detail(db: Session, codes: list[str], age: int | None, bmi: float | None,
+                      readings: dict | None = None) -> tuple[list[dict], list[str], list[dict]]:
+    """candidates(), and what the readings and the age / BMI rules left out,
+    one group per reason: [{line, names}] (line: as in the rules lines), for
+    "Why this draft" (fix 17 B). The safety grid's "avoid" per condition come
+    first (6959e408: the AI said tinea left nothing out; the grid avoids 4
+    floor exercises for it)."""
+    groups: list[dict] = []
+    display = {c.code: c.display_name for c in db.scalars(select(Condition).where(Condition.code.in_(codes)))}
+    exercise_names = {e.activity_type: e.display_name for e in db.scalars(select(Exercise))}
+    avoided: dict[str, list[str]] = defaultdict(list)
+    for r in db.scalars(select(SafetyRule).where(SafetyRule.condition_code.in_(codes), SafetyRule.verdict == "avoid")
+                        .order_by(SafetyRule.activity_type)):
+        avoided[r.condition_code].append(exercise_names.get(r.activity_type, r.activity_type))
+    for code in codes:
+        if avoided.get(code):
+            groups.append({"line": f"Not advised for {display.get(code, code)}: {', '.join(avoided[code])}.",
+                           "names": avoided[code]})
     approved = approved_exercises(db, codes)
     blocked, reading_lines = reading_limits(db, codes, readings)
     names = {e["activity_type"]: e["display_name"] for e in approved}
@@ -205,6 +227,7 @@ def candidates(db: Session, codes: list[str], age: int | None,
         out_now = [names[k] for k, w in blocked.items() if w == why and k in names]
         if out_now:
             rules.append(f"{why} Left out: {', '.join(out_now)}.")
+            groups.append({"line": rules[-1], "names": out_now})
     approved = [e for e in approved if e["activity_type"] not in blocked]
     ranks = _usefulness(db, codes)
     by_type = {e.activity_type: e for e in db.scalars(select(Exercise))}
@@ -220,6 +243,7 @@ def candidates(db: Session, codes: list[str], age: int | None,
             approved = [e for e in approved if not left_out(by_type[e["activity_type"]])]
             if dropped:
                 rules.append(f"{', '.join(dropped)} left out ({what}): {why} (provisional rule)")
+                groups.append({"line": rules[-1], "names": dropped})
     thin = bmi is not None and bmi < UNDERWEIGHT_BMI
     if thin:
         dropped = [e["display_name"] for e in approved if by_type[e["activity_type"]].intensity == "vigorous"]
@@ -227,6 +251,7 @@ def candidates(db: Session, codes: list[str], age: int | None,
         if dropped:
             rules.append(f"{', '.join(dropped)} left out (vigorous): BMI {bmi} < {UNDERWEIGHT_BMI:g}, "
                          "underweight (provisional rule)")
+            groups.append({"line": rules[-1], "names": dropped})
         if any(by_type[e["activity_type"]].exercise_type in ("strength", "balance") for e in approved):
             rules.append(f"Strength and balance exercises first: BMI {bmi} < {UNDERWEIGHT_BMI:g}, "
                          "underweight (provisional rule)")
@@ -251,7 +276,7 @@ def candidates(db: Session, codes: list[str], age: int | None,
                     "rank": (ranks.get(e["activity_type"]) or 99, ex.priority_order)})
     if older and out:
         rules.append(f"Doses one step below the defaults: age {age} >= {OLDER_AGE} (provisional rule)")
-    return out, rules
+    return out, rules, groups
 
 
 def plan_entry(e: dict) -> dict:

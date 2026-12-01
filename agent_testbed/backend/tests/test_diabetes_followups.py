@@ -181,20 +181,20 @@ def rules_reason(db, conditions):
 def test_rules_draft_says_control_not_known(db):
     reason = rules_reason(db, [{"code": "diabetes_controlled",
                                 "name": "Diabetes, control not known (no recent sugar reading)"}])
-    assert "safety grid for: Diabetes, control not known (no recent sugar reading)." in reason
+    assert "This draft is for: Diabetes, control not known (no recent sugar reading)." in reason
     assert "Sugar under control" not in reason
 
 
 def test_rules_draft_says_bp_above_target(db):
     reason = rules_reason(db, [{"code": "bp_controlled", "name": "BP above target (average 138/90 of 3 readings)"},
                                {"code": "obesity", "name": "Obesity"}])
-    assert "safety grid for: BP above target (average 138/90 of 3 readings), Obesity." in reason
+    assert "This draft is for: BP above target (average 138/90 of 3 readings), Obesity." in reason
     assert "BP under control" not in reason
 
 
 def test_a_code_with_no_decided_name_keeps_its_plain_name(db):
     reason = rules_reason(db, [{"code": "diabetes_controlled", "name": ""}])
-    assert "safety grid for: Sugar under control." in reason
+    assert "This draft is for: Sugar under control." in reason
 
 
 # ── TEST_RUN_2026-11-30 item 3: the refer reason names what triggered it ────

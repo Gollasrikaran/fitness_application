@@ -53,10 +53,17 @@ class AIAsk(BaseModel):
                                description="The QUESTIONS numbers it replaces; empty for a question of your own")
 
 
+class AIPoint(BaseModel):
+    condition: str = Field(description="The condition's code, from PATIENT's conditions")
+    text: str = Field(description="One short sentence for the doctor")
+
+
 class AIDraft(BaseModel):
     exercises: list[AIPick]
     instructions: str
-    reason: str
+    # "Why this draft" (fix 17 B): one point per condition, and the concerns in a few words
+    points: list[AIPoint] = Field(default_factory=list)
+    noted: str = ""
     ask: list[AIAsk] = Field(default_factory=list)
 
 
@@ -66,7 +73,9 @@ def _option(e: dict) -> str:
             + (f" (EVIDENCE: {'; '.join(e['benefits'])})" if e.get("benefits") else ""))
 
 
-def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], questions: dict | None = None) -> AIDraft:
+def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], facts: dict | None = None) -> AIDraft:
+    """`facts`: {keep, tidy} (questions_for_ai) and left_out (the rules'
+    leave-out lines)."""
     slots = plan_store.plan_slots(allowed)
     lines = "\n".join(f"{i}. {name} (return one activity_type from this list, not the part's name):\n"
                       + "\n".join(f"   - {_option(e)}" + ("  [best fit]" if j == 0 else "")
@@ -77,10 +86,12 @@ def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], questions: dic
                  f"first themselves. Return it once, with its why"
                  + (f" (EVIDENCE: {'; '.join(core['benefits'])})" if core.get("benefits") else "")
                  + f"; return no other of {', '.join(plan_store.CORE_AEROBIC)}.\n" if core else "")
-    questions = questions or {"keep": [], "tidy": []}
-    asked = "\n".join(f"- {q}" for q in questions["keep"]) or "(none)"
-    tidy = "\n".join(f"{i}. {q}" for i, q in enumerate(questions["tidy"], 1)) or "(none)"
-    prompt = DRAFT.format(slots=lines, core=core_line, count=len(slots), asked=asked, questions=tidy)
+    facts = facts or {}
+    asked = "\n".join(f"- {q}" for q in facts.get("keep", [])) or "(none)"
+    tidy = "\n".join(f"{i}. {q}" for i, q in enumerate(facts.get("tidy", []), 1)) or "(none)"
+    left_out = "\n".join(f"- {line}" for line in facts.get("left_out", [])) or "(nothing)"
+    prompt = DRAFT.format(slots=lines, core=core_line, count=len(slots), asked=asked, questions=tidy,
+                          left_out=left_out)
     about = patient_for_ai(assessment, patient)
     return ask_structured(prompt, "PATIENT\n" + json.dumps(about, ensure_ascii=False, default=str), AIDraft)
 
@@ -247,19 +258,11 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     items = ask_items(db, codes, patient, assessment)
 
     def save(source: str, exercises: list[dict], instructions: str, reason: str,
-             asks: list[str] | None = None) -> PlanProposal:
-        if provisional:  # the draft is still made: the doctor decides (fix 12)
-            reason = f"{provisional}\n{reason}"
-        weekly = plan_store.minutes_per_week(exercises)
-        if 0 < weekly < BENEFIT_MINUTES:  # E1 (fix 14): the starting dose next to the research's dose
-            reason += (f"\nWalking starts at {weekly} minutes a week; the research benefits are seen at about "
-                       f"{BENEFIT_MINUTES}. The plan is reviewed {plan_store.review_days(db)} days after approval, "
-                       "when the dose can be raised.")
-        if patient.get("eligibility_note"):  # for the doctor only, once, last (fix 15, B3): never changes the draft
-            reason += f"\n{patient['eligibility_note']}"
+             asks: list[str] | None = None, details: str = "") -> PlanProposal:
         proposal = PlanProposal(
             patient_id=patient_id, assessment_id=assessment["id"], kind="update" if current else "starter",
             source=source, instructions=instructions, exercises=exercises, reason=reason, conditions=codes,
+            reason_details=details,
             # The provisional line stays in the reason only (fix 17 A): it is not a question.
             ask_first=rules_asks(db, items, exercises) if asks is None else asks,
             changes=plan_store.exercise_changes(current.exercises, exercises) if current and exercises else [],
@@ -272,29 +275,41 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         lines = ["A doctor must write this plan: no AI draft.", *(f"- {w}" for w in why)]
         if current:
             lines.append("The current plan stays until you approve a new one.")
+        if provisional:  # the draft is still made: the doctor decides (fix 12)
+            lines.insert(0, provisional)
+        if patient.get("eligibility_note"):  # for the doctor only, once, last (fix 15, B3)
+            lines.append(patient["eligibility_note"])
         return save("doctor", [], "", "\n".join(lines))
 
     if assessment["severity"] == "severe":
         return doctor(assessment["severe_reasons"])
     readings = assessment.get("readings") or {}
-    allowed, profile_rules = plan_store.candidates(db, codes, patient.get("age"), patient.get("bmi"), readings)
+    allowed, profile_rules, left_out = plan_store.candidates_detail(db, codes, patient.get("age"), patient.get("bmi"),
+                                                                    readings)
     if not allowed:
         return doctor([f"No exercise is allowed for this patient: {label}", *profile_rules])
+    known = _numbers(" ".join(str(patient.get(k) or "") for k in ("age", "bmi")))  # the AI may quote these
+    concerns = [c for c in assessment.get("concerns") or [] if not c.lower().startswith("medicine:")]
+
+    def why(exercises: list[dict], answer: AIDraft | None, first: list[str]) -> str:
+        return why_this_draft(codes, names, left_out, profile_rules, concerns, answer, known, exercises,
+                              plan_store.review_days(db),
+                              [*([provisional_short(provisional)] if provisional else []), *first],
+                              patient.get("eligibility_note"))
 
     try:
         # No condition advice for the AI: the code adds it (patient_instructions()).
-        answer = ask_ai(assessment, patient, allowed, questions_for_ai(items))
-        known = _numbers(" ".join(str(patient.get(k) or "") for k in ("age", "bmi")))  # the AI may quote these
+        answer = ask_ai(assessment, patient, allowed,
+                        {**questions_for_ai(items), "left_out": [g["line"] for g in left_out]})
         exercises, problems = _from_ai(answer, allowed, known)
         problems += plan_store.violations(db, exercises, codes, readings) if not problems else []
     except Exception as exc:  # the rules draft the plan instead
         log.error("Draft AI call failed for patient %s: %s", patient_id, exc)
         answer, problems = None, [f"the AI was unavailable ({type(exc).__name__})"]
     if not problems:
-        reason = "\n".join([answer.reason.strip(), *profile_rules,
-                            DOSES_LINE])
-        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises, readings), reason,
-                    tidy_asks(db, items, exercises, answer.ask, known))
+        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises, readings),
+                    why(exercises, answer, []), tidy_asks(db, items, exercises, answer.ask, known),
+                    details="\n".join([*grid_lines(left_out, profile_rules), *profile_rules, DOSES_LINE]))
 
     log.warning("AI draft not used for patient %s: %s", patient_id, "; ".join(problems))
     exercises, profile_rules = plan_store.starter_exercises(db, codes, patient.get("age"), patient.get("bmi"), readings=readings)
@@ -303,9 +318,86 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     if broken or not exercises:  # can't happen with a consistent grid; never save a broken draft
         log.error("Rule draft broke the rules for patient %s: %s", patient_id, "; ".join(broken))
         return doctor([f"The rules could not build a safe draft: {'; '.join(broken) or 'no exercises'}"])
-    reason = "\n".join([f"AI draft not used: {'; '.join(problems)}.",
-                        f"Exercises chosen by the safety grid for: {label}.", *profile_rules])
-    return save("rules", exercises, patient_instructions(db, codes, RULES_OPENING, exercises, readings), reason)
+    return save("rules", exercises, patient_instructions(db, codes, RULES_OPENING, exercises, readings),
+                why(exercises, None, [f"AI draft not used: {'; '.join(problems)}."]),
+                details="\n".join([f"Exercises chosen by the safety grid for: {label}.",
+                                   *grid_lines(left_out, profile_rules), *profile_rules]))
+
+
+# "Why this draft" (fix 17 B, 2026-12-01): why the draft is what it is, at a
+# glance. Code gives the facts (the conditions as the rules decided them, what
+# each reading or the age / BMI left out, the concerns, the dose); the AI
+# writes one point per condition and the concerns in a few words; code checks
+# them. Concerns never shape the exercises, and the summary says so. The full
+# rule lines go to reason_details (folded on screen).
+POINT_CHARS = 300  # a longer AI point is dropped
+NOTED_CHARS = 300
+MAX_NOTED = 4  # concerns named in "Also noted"; the rest are counted
+_ITEM_COMMA = re.compile(r",\s*(?![^()]*\))")  # a comma between items, not inside brackets
+
+
+def grid_lines(left_out: list[dict], profile_rules: list[str]) -> list[str]:
+    """The leave-out lines that aren't rules lines: the grid's "not advised" per condition (for the details)."""
+    return [g["line"] for g in left_out if g["line"] not in profile_rules]
+
+
+def short_name(name: str) -> str:
+    """"BP above target (average 138/90 of 3 readings)" -> "BP above target"."""
+    return re.sub(r"\s*\(.*?\)", "", name).strip() or name
+
+
+def provisional_short(line: str) -> str:
+    return line.replace(" Please check the questions below before approving.", "")
+
+
+def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict], profile_rules: list[str],
+                   concerns: list[str], answer: AIDraft | None, known: set[str], exercises: list[dict],
+                   review_days: int, first: list[str], note: str | None) -> str:
+    """The summary: `first` lines (provisional, AI not used), the conditions,
+    a point per condition, what no point names of the leave-outs, the
+    concerns, the dose, and the screening note last. The AI's points:
+    only for the patient's conditions, one each, every number from the facts
+    (names, leave-out lines, age, BMI); its concern line: every number from
+    the concerns. A check that fails drops the AI's line; code's line stands."""
+    real = [c for c in codes if c != "none"]
+    lines = list(first)
+    lines.append(f"This draft is for: {', '.join(names.get(c, c) for c in real)}." if real
+                 else "This draft is for: no long-term condition in the record; a general starter plan.")
+    facts = known | _numbers(" ".join([*names.values(), *(g["line"] for g in left_out)]))
+    points: dict[str, str] = {}
+    for p in (answer.points if answer else []):
+        code, text = p.condition.strip(), " ".join(p.text.split())
+        if code in real and code not in points and text and len(text) <= POINT_CHARS and _numbers(text) <= facts:
+            points[code] = text
+        elif text:
+            log.warning("Why-this-draft point dropped (%s): %r", code, text)
+    lines += [f"- {short_name(names.get(c, c))}: {points[c]}" for c in real if c in points]
+    said = " ".join(points.values()).lower()
+    if points:  # what no point names, in short: the full lines are in the details (6959e408: the BP reading again)
+        unnamed = list(dict.fromkeys(n for g in left_out for n in g["names"] if n.lower() not in said))
+        lines += [f"- Also left out: {', '.join(unnamed)} (see Details)."] if unnamed else []
+    else:  # no AI points (rules draft): each leave-out with its reason
+        lines += [f"- {g['line']}" for g in left_out]
+    grouped = {g["line"] for g in left_out}
+    lines += [f"- {line}" for line in profile_rules if line not in grouped]  # e.g. doses one step lower at 60+
+    noted = " ".join((answer.noted if answer else "").split()).rstrip(".")
+    items = [i.strip() for i in _ITEM_COMMA.split(noted) if i.strip()]
+    if len(items) > MAX_NOTED:  # the AI listed every concern (6959e408: 12): the first few
+        noted = ", ".join(items[:MAX_NOTED]) + ", and more under Concerns"
+    if noted and len(noted) <= NOTED_CHARS and _numbers(noted) <= known | _numbers(" ".join(concerns)):
+        lines.append(f"Also noted: {noted}. These don't change the exercises; check them before approving.")
+    elif concerns:
+        lines.append(f"Also noted: {len(concerns)} concern{'s' if len(concerns) > 1 else ''} for you under Concerns. "
+                     "They don't change the exercises.")
+    weekly = plan_store.minutes_per_week(exercises)
+    if weekly:
+        lines.append(f"Dose: walking starts at {weekly} minutes a week"
+                     + (f", building to about {BENEFIT_MINUTES} (the amount the research is based on)"
+                        if weekly < BENEFIT_MINUTES else "")
+                     + f"; review {review_days} days after approval.")
+    if note:  # for the doctor only, once, last (fix 15, B3): never changes the draft
+        lines.append(note)
+    return "\n".join(lines)
 
 
 # The patient's instructions (fix 02, 2026-11-20): the AI writes only the

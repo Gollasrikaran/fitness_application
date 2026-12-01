@@ -171,8 +171,8 @@ def test_each_exercise_carries_its_own_why_not_the_reason(db):
     p = build_draft(db, "p1", assessment(["bp_controlled"]), PATIENT,
                     ask_ai=ai_picking("sit_to_stand", "walk", "slow_breathing"))
     assert p.source == "ai" and all(e["why"] for e in p.exercises)
-    assert not any(line.startswith("- ") for line in p.reason.splitlines())
-    assert "Doses are the starting doses from our exercise rules" in p.reason
+    assert "helps" not in p.reason  # the exercises' whys stay under the exercises
+    assert "Doses are the starting doses from our exercise rules" in p.reason_details  # fix 17 B: in the details
 
 
 def test_walking_is_not_repeated_when_the_ai_already_picked_it(db):
@@ -406,5 +406,5 @@ def test_ai_draft_never_calls_the_doses_reviewed(db):
     p = build_draft(db, "p1", assessment(["none"]), PATIENT,
                     ask_ai=ai_picking("walk", "sit_to_stand", "wall_pushup", "single_leg_stand", "slow_breathing"))
     assert p.source == "ai", p.reason
-    assert "not clinically reviewed yet" in p.reason and "the AI does not set doses" in p.reason
-    assert "reviewed starting doses" not in p.reason
+    assert "not clinically reviewed yet" in p.reason_details and "the AI does not set doses" in p.reason_details
+    assert "reviewed starting doses" not in p.reason + p.reason_details

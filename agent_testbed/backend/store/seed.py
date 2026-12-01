@@ -51,6 +51,7 @@ ADDED_COLUMNS = (
     f'REFERENCES "{SCHEMA}".assessments (id)',
     f'ALTER TABLE "{SCHEMA}".assessments ADD COLUMN IF NOT EXISTS readings JSON',
     f'ALTER TABLE "{SCHEMA}".plan_proposals ADD COLUMN IF NOT EXISTS ask_first JSON',
+    f'ALTER TABLE "{SCHEMA}".plan_proposals ADD COLUMN IF NOT EXISTS reason_details TEXT',
 )
 
 

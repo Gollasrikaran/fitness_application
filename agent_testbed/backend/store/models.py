@@ -279,6 +279,8 @@ class PlanProposal(Base):
     exercises: Mapped[list] = mapped_column(JSON, default=list)
     changes: Mapped[list] = mapped_column(JSON, default=list)  # [{activity_type, name, from, to, note}]
     reason: Mapped[str] = mapped_column(Text)  # why it was drafted, for the doctor
+    # The full rule lines behind the reason (readings with dates, the doses line), folded on screen (fix 17 B)
+    reason_details: Mapped[str] = mapped_column(Text, default="")
     conditions: Mapped[list] = mapped_column(JSON, default=list)
     patient_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     based_on_plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), nullable=True)
