@@ -160,3 +160,62 @@ def test_the_hba1c_never_changes_the_decision(ref):
     """A high HbA1c is limited by the reading rule (10%+: no vigorous), not by sending to a doctor."""
     out, dm = diabetes(ref, labs=[{"date": "2026-10-01", "hba1c": 11.2}])
     assert dm["code"] == "diabetes_controlled" and out["severity"] != "severe"
+
+
+# ── Item 11: the rules draft uses the decided names (2026-11-30) ────────────
+# When the AI is down, the rules draft's reason said "Sugar under control"
+# (the condition's plain name) for a diabetic whose sugar is not known.
+
+from agent.draft import build_draft  # noqa: E402
+from tests.test_draft import PATIENT, ai_down  # noqa: E402
+
+
+def rules_reason(db, conditions):
+    a = {"id": "a1", "codes": [c["code"] for c in conditions], "severity": "moderate", "severe_reasons": [],
+         "problem": "diabetes", "body_area": "general", "concerns": [], "conditions": conditions}
+    p = build_draft(db, "p1", a, PATIENT, ask_ai=ai_down)
+    assert p.source == "rules"
+    return p.reason
+
+
+def test_rules_draft_says_control_not_known(db):
+    reason = rules_reason(db, [{"code": "diabetes_controlled",
+                                "name": "Diabetes, control not known (no recent sugar reading)"}])
+    assert "safety grid for: Diabetes, control not known (no recent sugar reading)." in reason
+    assert "Sugar under control" not in reason
+
+
+def test_rules_draft_says_bp_above_target(db):
+    reason = rules_reason(db, [{"code": "bp_controlled", "name": "BP above target (average 138/90 of 3 readings)"},
+                               {"code": "obesity", "name": "Obesity"}])
+    assert "safety grid for: BP above target (average 138/90 of 3 readings), Obesity." in reason
+    assert "BP under control" not in reason
+
+
+def test_a_code_with_no_decided_name_keeps_its_plain_name(db):
+    reason = rules_reason(db, [{"code": "diabetes_controlled", "name": ""}])
+    assert "safety grid for: Sugar under control." in reason
+
+
+# ── TEST_RUN_2026-11-30 item 3: the refer reason names what triggered it ────
+
+def refer_reasons(ref, *visits):
+    ctx = context()
+    ctx["visits"] = [{"date": d, "diagnosis_provisional": dx, "complaint": None, "vitals": {}} for d, dx in visits]
+    ctx["vitals_recent"] = []
+    out = finalize(ctx, ref, rule_findings(ctx, ref, TODAY), {"severity": "mild", "problem": "x"}, [], TODAY)
+    return [r for r in out["severe_reasons"] if "needs a doctor" in r]
+
+
+def test_the_refer_reason_quotes_the_record_without_the_code(ref):
+    """03cf014c (P4): "Vertigo and Generalised weakness" on 28 Oct."""
+    (reason,) = refer_reasons(ref, ("2026-10-28", "Vertigo and Generalised weakness"))
+    assert reason == ('Something else / not listed needs a doctor: '
+                      'visit 2026-10-28, diagnosis: "Vertigo and Generalised weakness"')
+    assert "other_unlisted" not in reason
+
+
+def test_more_evidence_is_counted_not_listed(ref):
+    (reason,) = refer_reasons(ref, ("2026-11-10", "Gangrene toe"), ("2026-10-01", "Diabetic foot ulcer"))
+    assert reason.startswith("Diabetes complication (feet or eyes) needs a doctor: visit 2026-11-10")
+    assert reason.endswith("(and 1 more)")

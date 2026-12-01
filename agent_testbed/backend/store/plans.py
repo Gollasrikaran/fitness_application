@@ -7,7 +7,7 @@ Every draft is a PlanProposal that waits for a doctor. Only an approved one
 becomes a Plan, which is what the patient sees and follows.
 
 - candidates(): the exercises the safety grid allows for *all* the patient's
-  conditions, most useful first, at the reviewed starting doses.
+  conditions, most useful first, at the starting doses (POC values, not clinically reviewed yet).
 - starter_exercises(): the rule-built plan (no AI), the fallback when the
   AI can't draft one.
 - violations(): why a draft breaks the rules. Every AI or rules draft is

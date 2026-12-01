@@ -104,5 +104,17 @@ Return:
 Ignore medicines: never use a medicine (or its side effects) to choose an exercise or in a why or the reason; the doctor sees the medicines separately.
 Concerns are for the doctor: never say an exercise treats or helps a symptom listed in concerns (e.g. an unexplained weakness); you may only advise caution because of it.
 3. reason: one or two lines for the doctor: why this set suits this patient. Call each condition by its name in PATIENT; don't say a condition is under control unless its name says so. You may use the EVIDENCE lines; add no other medical claims.
+4. ask: the doctor's "Ask before approving" list, tidied for this patient. ALREADY ASKED are questions the doctor always sees: never repeat or reword them. Tidy QUESTIONS:
+- merge questions that ask the same thing into one (e.g. how much they walk now, and whether they can walk 10 minutes without stopping);
+- turn a "From the record:" item into one short question with its key fact (e.g. "Which height is right: 158 cm or 165 cm?"); the doctor still sees the full text under Concerns;
+- keep the meaning of every other question; you may shorten its wording;
+- you may add at most 2 questions of your own, only when the record clearly calls for one (sources empty).
+Each item: question (one short question, under 25 words, plain English) and sources (the QUESTIONS numbers it replaces). Every QUESTIONS number belongs in one item's sources; a number you leave out is shown as it is. Any number you write must be copied from its source questions, or be the patient's age or BMI.
+
+ALREADY ASKED:
+{asked}
+
+QUESTIONS:
+{questions}
 
 Use only activity_type values from SLOTS. Never invent anything."""

@@ -19,7 +19,7 @@ def assessment(codes, severity="moderate", reasons=()):
 
 
 def ai_picking(*kinds, instructions="Go slowly. Stop and phone your doctor if it hurts."):
-    def ask(_assessment, _patient, _allowed):
+    def ask(_assessment, _patient, _allowed, _questions=None):
         return AIDraft(exercises=[AIPick(activity_type=k, why="helps") for k in kinds],
                        instructions=instructions, reason="Gentle start.")
     return ask
@@ -172,7 +172,7 @@ def test_each_exercise_carries_its_own_why_not_the_reason(db):
                     ask_ai=ai_picking("sit_to_stand", "walk", "slow_breathing"))
     assert p.source == "ai" and all(e["why"] for e in p.exercises)
     assert not any(line.startswith("- ") for line in p.reason.splitlines())
-    assert "Doses are the reviewed starting doses" in p.reason
+    assert "Doses are the starting doses from our exercise rules" in p.reason
 
 
 def test_walking_is_not_repeated_when_the_ai_already_picked_it(db):
@@ -299,7 +299,7 @@ def test_the_research_lines_no_longer_say_after_meals_or_4_7():
 
 
 def ai_with_whys(whys):
-    def ask(_assessment, _patient, _allowed):
+    def ask(_assessment, _patient, _allowed, _questions=None):
         return AIDraft(exercises=[AIPick(activity_type=k, why=w) for k, w in whys.items()],
                        instructions="Go slowly.", reason="Gentle start.")
     return ask
@@ -342,7 +342,7 @@ def test_fungal_and_dermatitis_get_opposite_skin_advice(db):
 def test_the_conditions_advice_is_added_by_code_not_by_the_ai(db):
     seen = {}
 
-    def ask(assessment, patient, allowed):
+    def ask(assessment, patient, allowed, _questions=None):
         seen.update(patient)
         return ai_picking("walk")(assessment, patient, allowed)
 
@@ -398,3 +398,13 @@ def test_research_lines_name_the_condition_not_its_control(db):
     allowed, _ = plans.candidates(db, ["bp_controlled", "diabetes_controlled"], 50, 24)
     walk = next(e for e in allowed if e["activity_type"] == "walk")
     assert [b.split(":")[0] for b in walk["benefits"]] == ["BP", "Diabetes"]
+
+
+def test_ai_draft_never_calls_the_doses_reviewed(db):
+    """TEST_RUN_2026-11-30 item 1: the doses are POC values, not clinically reviewed;
+    the line used to say "the reviewed starting doses"."""
+    p = build_draft(db, "p1", assessment(["none"]), PATIENT,
+                    ask_ai=ai_picking("walk", "sit_to_stand", "wall_pushup", "single_leg_stand", "slow_breathing"))
+    assert p.source == "ai", p.reason
+    assert "not clinically reviewed yet" in p.reason and "the AI does not set doses" in p.reason
+    assert "reviewed starting doses" not in p.reason

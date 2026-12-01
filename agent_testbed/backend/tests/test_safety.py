@@ -3,6 +3,7 @@ whatever the AI says, the rules' severity stands; BP control follows the
 average reading (fix 03) and sugar control the clinic's flags; warning
 complaints; the AI quote checks."""
 import random
+import re
 from datetime import date
 
 import pytest
@@ -233,7 +234,10 @@ def test_no_ai_answer_lowers_severity_or_removes_a_condition(ref):
         out = finalize(ctx, ref, rules(), answer,
                        [Finding(c, "ai", "visit 2026-10-20, diagnosis", "x") for c in ai_codes])
         assert RANK[out["severity"]] >= RANK[baseline["severity"]]
-        assert set(baseline["severe_reasons"]) <= set(out["severe_reasons"])
+        # The AI's extra evidence may change a refer reason's "(and N more)" count (TEST_RUN_2026-11-30
+        # item 3), never the reason or its first evidence line.
+        no_count = lambda rs: {re.sub(r" \(and \d+ more\)$", "", r) for r in rs}
+        assert no_count(baseline["severe_reasons"]) <= no_count(out["severe_reasons"])
         # A condition the rules found stays, or only gets stricter (controlled -> not controlled;
         # underactive thyroid -> overactive, 2026-11-18).
         stricter = {"bp_controlled": "high_bp", "diabetes_controlled": "diabetes",

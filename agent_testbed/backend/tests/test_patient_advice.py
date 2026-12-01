@@ -85,7 +85,7 @@ def asks(db, codes, age, sex, concerns=()):
 def test_everyone_gets_the_basic_questions(db):
     q = asks(db, ["none"], 40, "MALE")
     assert "Chest pain, breathlessness or dizziness when active?" in q and "Pain in the legs when walking?" in q
-    assert "Do they smoke?" in q
+    assert not any("smoke" in x for x in q)  # fix 17 A: our rules never use the answer
     assert not any("falls" in x or "Pregnant" in x for x in q)
 
 
@@ -137,14 +137,22 @@ from agent.draft import provisional_line
 def test_one_visit_is_provisional():
     """30ca6dbf: one visit on 26 Sep, draft on 20 Nov."""
     line = provisional_line({"first": "2026-09-26", "last": "2026-09-26", "dates": 1}, _date(2026, 11, 20), 30)
-    assert line == ("Provisional draft: based on 1 visit (2026-09-26), the latest 55 days ago. "
+    assert line == ("Provisional draft: only 1 visit (2026-09-26), 55 days ago. "
                     "Please check the questions below before approving.")
 
 
+def test_one_recent_visit_is_provisional_without_an_age():
+    line = provisional_line({"first": "2026-11-15", "last": "2026-11-15", "dates": 1}, _date(2026, 11, 20), 30)
+    assert line == "Provisional draft: only 1 visit (2026-11-15). Please check the questions below before approving."
+
+
 def test_an_old_latest_visit_is_provisional():
-    """6959e408: 15 visit dates, the latest on 10 Oct (41 days)."""
+    """6959e408: 15 visit dates, the latest on 10 Oct (41 days). The line names the
+    real reason, not the visit count (TEST_RUN_2026-11-30 item 2)."""
     line = provisional_line({"first": "2026-05-18", "last": "2026-10-10", "dates": 15}, _date(2026, 11, 20), 30)
-    assert line.startswith("Provisional draft: based on 15 visits (2026-05-18 to 2026-10-10), the latest 41 days ago.")
+    assert line == ("Provisional draft: the latest visit was 41 days ago (2026-10-10), so the record may be out of "
+                    "date. Please check the questions below before approving.")
+    assert "15 visits" not in line
 
 
 def test_a_recent_record_is_not_provisional():
@@ -157,7 +165,8 @@ def test_a_provisional_draft_is_still_made_and_says_so_first(db):
     p = build_draft(db, "p1", assessment(["asthma_controlled"]), patient, ask_ai=ai_picking("walk"),
                     today=_date(2026, 11, 20))
     assert p.source == "ai" and p.exercises
-    assert p.reason.startswith("Provisional draft:") and p.ask_first[0].startswith("Provisional draft:")
+    assert p.reason.startswith("Provisional draft:")
+    assert not any(q.startswith("Provisional draft:") for q in p.ask_first)  # fix 17 A: not a question
 
 
 def test_the_only_visit_for_a_cold_is_a_concern():

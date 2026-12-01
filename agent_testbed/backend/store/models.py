@@ -141,7 +141,8 @@ class ConditionCard(Base):
     "Ask before approving"; advice: a
     line for the patient; stop_signs: complaint phrases, "|", that send the
     patient to a doctor while the reading is missing; stop_reason: the
-    severe reason ({date}, {complaint})."""
+    severe reason ({date}, {complaint}). keep, only_if: as AskQuestion's,
+    for the card's question."""
     __tablename__ = "condition_cards"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     codes: Mapped[str] = mapped_column(String(256))
@@ -153,16 +154,24 @@ class ConditionCard(Base):
     advice: Mapped[str] = mapped_column(Text, default="")
     stop_signs: Mapped[str] = mapped_column(Text, default="")
     stop_reason: Mapped[str] = mapped_column(Text, default="")
+    keep: Mapped[bool] = mapped_column(Boolean, default=False)
+    only_if: Mapped[str] = mapped_column(String(128), default="")
 
 
 class AskQuestion(Base):
     """A question the doctor should ask before approving a plan
     (data/ask_before_approving.csv, fix 11). who: "all", "age60",
-    "women18_49", or condition codes separated by "|"."""
+    "women18_49", or condition codes separated by "|". keep (fix 17 A): a
+    must-keep question, always shown in its own wording, never merged or
+    dropped by the AI. only_if: shown only when the draft has an exercise
+    with this property, "<property>=<value>|<value>" (e.g.
+    activity_type=wall_pushup); empty: always."""
     __tablename__ = "ask_before_approving"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     who: Mapped[str] = mapped_column(String(256))
     question: Mapped[str] = mapped_column(Text)
+    keep: Mapped[bool] = mapped_column(Boolean, default=False)
+    only_if: Mapped[str] = mapped_column(String(128), default="")
 
 
 class TimeWindow(Base):

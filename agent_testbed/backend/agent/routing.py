@@ -85,16 +85,35 @@ def _height_concerns(context: dict) -> list[str]:
     heights = heights[:1] + sorted(heights[1:], key=lambda h: latest_on[h], reverse=True)
     text =", ".join(f"{h:g} cm ({'latest, ' if h == current else ''}{latest_on[h]})" for h in heights)
     weight = body.get("weight_kg")
+    # Asked before approving (fix 17 A, 2026-12-01) only when a BMI rule depends
+    # on the height: 069d26fe's 159-164 cm (BMI 19.7-21) changed nothing.
     if not weight:
-        return [f"Height recorded differently between visits: {text}. Please check the height."]
+        return [f"Height recorded differently between visits: {text}. No weight recorded, so no BMI rule uses it."]
     bmis = [round(float(weight) / (h / 100) ** 2, 1) for h in heights]
     shown = (" or ".join(f"{b:g}" for b in bmis) if len(bmis) == 2
              else f"{min(bmis):g} to {max(bmis):g} (latest {bmis[0]:g})")
     line = f"Height recorded differently between visits: {text}. With {float(weight):g} kg that is BMI {shown}."
     crossed = [f"{t:g}" for t in (HIGH_BMI, UNDERWEIGHT_BMI) if min(bmis) < t <= max(bmis)]
-    if crossed:
-        line += f" The BMI {' and '.join(crossed)} rules depend on which is right (the latest height is used)."
+    if not crossed:
+        return [line + " No BMI rule changes with it."]
+    line += f" The BMI {' and '.join(crossed)} rules depend on which is right (the latest height is used)."
     return [line + " Please check the height."]
+
+
+_HEIGHT_CM = re.compile(r"(\d+(?:\.\d+)?) cm \(")
+_HEIGHT_BMI = re.compile(r"that is BMI (.+?)\. The (BMI .+?) rules depend on which is right")
+
+
+def height_question(concern: str) -> str | None:
+    """The "Ask before approving" question for a height concern a BMI rule
+    depends on (fix 17 A): every height and BMI, written by code so none is
+    lost (069d26fe: the AI kept 2 of 4 heights). None for any other line."""
+    found = _HEIGHT_BMI.search(concern)
+    heights = _HEIGHT_CM.findall(concern)
+    if not concern.startswith("Height recorded differently") or not found or len(heights) < 2:
+        return None
+    listed = ", ".join(f"{h} cm" for h in heights[:-1]) + f" or {heights[-1]} cm"
+    return f"Which height is right: {listed}? (BMI {found.group(1)}: the {found.group(2)} rules depend on it.)"
 
 
 # A record of one visit for a short illness (fix 12, 2026-11-20): 30ca6dbf's
@@ -425,6 +444,18 @@ def _card_stops(context: dict, ref: Reference | None, codes: list[str], today: d
     return out
 
 
+def _refer_reason(g: dict) -> str:
+    """The severe reason for a refer condition, with what in the record
+    triggered it (TEST_RUN_2026-11-30 item 3: "Something else / not listed
+    (other_unlisted) needs a doctor" didn't say it was the vertigo). The
+    first evidence line, "(and N more)" for the rest; no internal code."""
+    evidence = g.get("evidence") or []
+    if not evidence:
+        return f"{g['name']} needs a doctor"
+    more = f" (and {len(evidence) - 1} more)" if len(evidence) > 1 else ""
+    return f"{g['name']} needs a doctor: {evidence[0]}{more}"
+
+
 def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
              ai_findings: list[Finding], today: date | None = None) -> dict:
     """`today`: for the readings' windows in "under control" (default: the
@@ -486,7 +517,7 @@ def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
         g["found_by"] = " + ".join(sorted(g["found_by"]))
         g.pop("_seen", None)
 
-    reasons = [f"{g['name']} ({g['code']}) needs a doctor" for g in conditions if g["bucket"] == "refer"]
+    reasons = [_refer_reason(g) for g in conditions if g["bucket"] == "refer"]
     reasons += [f"Critical vital: {f['code']} = {f['value']} on {f['date']}"
                 for f in context["vital_flags"] if f["severity"] == "CRITICAL"]
     reasons += [f"Recorded by a doctor as severe: {c['name']}" for c in context["conditions"]["doctor_recorded"]

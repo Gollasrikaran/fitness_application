@@ -144,3 +144,11 @@ def test_several_heights_and_no_threshold_crossed():
     [line] = _height_concerns(heights_ctx(53, ("2026-10-03", 159.0), ("2026-08-10", 164.0), ("2026-07-31", 162.0)))
     assert "159 cm (latest, 2026-10-03), 164 cm (2026-08-10), 162 cm (2026-07-31)" in line
     assert "BMI 19.7 to 21 (latest 21)" in line and "depend on" not in line
+    assert line.endswith("No BMI rule changes with it.")  # not asked before approving (fix 17 A)
+
+
+def test_heights_with_no_weight_are_not_asked():
+    ctx = {"visits": [], "body": {"weight_kg": None, "height_cm": 158.0},
+           "vitals_recent": [{"date": "2026-10-10", "height_cm": 158.0}, {"date": "2026-06-01", "height_cm": 165.0}]}
+    [line] = _height_concerns(ctx)
+    assert line.endswith("No weight recorded, so no BMI rule uses it.") and "Please check" not in line

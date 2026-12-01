@@ -82,12 +82,25 @@ def init_store() -> None:
                    for r in _rows("warning_complaints.csv"))
         db.add_all(ReadingRule(**r) for r in reading_rules())
         db.add_all(TimeWindow(**w) for w in time_windows(conditions))
-        db.add_all(AskQuestion(who=r["who"].strip(), question=r["question"].strip())
+        db.add_all(AskQuestion(who=r["who"].strip(), question=r["question"].strip(), **ask_flags(r, exercises))
                    for r in _rows("ask_before_approving.csv") if r.get("question"))
-        db.add_all(ConditionCard(**c) for c in condition_cards(conditions))
+        db.add_all(ConditionCard(**c) for c in condition_cards(conditions, exercises))
 
 
-def condition_cards(conditions: dict) -> list[dict]:
+def ask_flags(r: dict, exercises: dict) -> dict:
+    """A question's keep and only_if columns (fix 17 A). An only_if that names
+    an unknown property or exercise is ignored with a warning: the question is
+    then always shown, never silently lost."""
+    only_if = (r.get("only_if") or "").strip()
+    known = {**EXERCISE_PROPERTIES, "activity_type": set(exercises)}
+    if any(prop not in known or not values or not values <= known[prop] for prop, values in parse_leave_out(only_if)):
+        log.warning("Question %r: only_if %r ignored (unknown property or exercise)",
+                    (r.get("question") or r.get("ask") or "")[:40], only_if)
+        only_if = ""
+    return {"keep": (r.get("keep") or "").strip().lower() == "yes", "only_if": only_if}
+
+
+def condition_cards(conditions: dict, exercises: dict | None = None) -> list[dict]:
     """data/condition_cards.csv (fix 16), minus a card with an unknown
     condition or reading."""
     out = []
@@ -107,7 +120,8 @@ def condition_cards(conditions: dict) -> list[dict]:
         out.append({"codes": "|".join(codes), "needs": readings[0] if readings else "",
                     "counts_also": "|".join(readings[1:]),
                     **{k: (r.get(k) or "").strip()
-                       for k in ("if_missing", "missing_note", "ask", "advice", "stop_signs", "stop_reason")}})
+                       for k in ("if_missing", "missing_note", "ask", "advice", "stop_signs", "stop_reason")},
+                    **ask_flags(r, exercises or {})})
     log.info("Condition cards loaded: %d", len(out))
     return out
 

@@ -114,7 +114,7 @@ def ai_picking(*kinds):
 def test_ai_offered_only_what_the_reading_allows(db):
     seen = {}
 
-    def ask(_a, _p, offered):
+    def ask(_a, _p, offered, _questions=None):
         seen["kinds"] = {e["activity_type"] for e in offered}
         return AIDraft(exercises=[AIPick(activity_type="walk", why="x")], instructions="Go slowly.", reason="r")
     p = build_draft(db, "p1", assessment(["bp_controlled"], bp(150, 95)), PATIENT, ask_ai=ask)

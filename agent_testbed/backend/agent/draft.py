@@ -30,14 +30,14 @@ from sqlalchemy.orm import Session
 
 from agent.assess import run_assessment
 from agent.conditions import load_reference
-from agent.routing import _record_span
+from agent.routing import _record_span, height_question
 from agent.llm import ask_structured
 from agent.prompts import DRAFT
 from app.source import clinic
 from store import cards as condition_cards
 from store import plans as plan_store
 from store.db import session
-from store.models import AskQuestion, Condition, PlanProposal
+from store.models import AskQuestion, Condition, Exercise, PlanProposal
 
 log = logging.getLogger("agent.draft")
 
@@ -47,10 +47,17 @@ class AIPick(BaseModel):
     why: str = Field(description="One line for the doctor")
 
 
+class AIAsk(BaseModel):
+    question: str = Field(description="One short question for the doctor")
+    sources: list[int] = Field(default_factory=list,
+                               description="The QUESTIONS numbers it replaces; empty for a question of your own")
+
+
 class AIDraft(BaseModel):
     exercises: list[AIPick]
     instructions: str
     reason: str
+    ask: list[AIAsk] = Field(default_factory=list)
 
 
 def _option(e: dict) -> str:
@@ -59,7 +66,7 @@ def _option(e: dict) -> str:
             + (f" (EVIDENCE: {'; '.join(e['benefits'])})" if e.get("benefits") else ""))
 
 
-def _ask_ai(assessment: dict, patient: dict, allowed: list[dict]) -> AIDraft:
+def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], questions: dict | None = None) -> AIDraft:
     slots = plan_store.plan_slots(allowed)
     lines = "\n".join(f"{i}. {name} (return one activity_type from this list, not the part's name):\n"
                       + "\n".join(f"   - {_option(e)}" + ("  [best fit]" if j == 0 else "")
@@ -70,7 +77,10 @@ def _ask_ai(assessment: dict, patient: dict, allowed: list[dict]) -> AIDraft:
                  f"first themselves. Return it once, with its why"
                  + (f" (EVIDENCE: {'; '.join(core['benefits'])})" if core.get("benefits") else "")
                  + f"; return no other of {', '.join(plan_store.CORE_AEROBIC)}.\n" if core else "")
-    prompt = DRAFT.format(slots=lines, core=core_line, count=len(slots))
+    questions = questions or {"keep": [], "tidy": []}
+    asked = "\n".join(f"- {q}" for q in questions["keep"]) or "(none)"
+    tidy = "\n".join(f"{i}. {q}" for i, q in enumerate(questions["tidy"], 1)) or "(none)"
+    prompt = DRAFT.format(slots=lines, core=core_line, count=len(slots), asked=asked, questions=tidy)
     about = patient_for_ai(assessment, patient)
     return ask_structured(prompt, "PATIENT\n" + json.dumps(about, ensure_ascii=False, default=str), AIDraft)
 
@@ -188,6 +198,11 @@ def _rules_whys(exercises: list[dict], allowed: list[dict]) -> list[dict]:
             for x in exercises]
 
 
+# On every AI draft: the AI picks exercises, never doses. The doses are POC
+# values, not yet signed off by a doctor (TEST_RUN_2026-11-30 item 1: it
+# used to say "the reviewed starting doses").
+DOSES_LINE = ("Doses are the starting doses from our exercise rules (not clinically reviewed yet); "
+              "the AI does not set doses.")
 BENEFIT_MINUTES = 150  # walking a week the BP and diabetes research benefits come from (fix 14)
 PROVISIONAL_MIN_DATES = 2  # fewer visit dates than this: a provisional draft (fix 12)
 
@@ -203,10 +218,15 @@ def provisional_line(record: dict | None, today: date, days: int) -> str | None:
     age = (today - last).days
     if dates >= PROVISIONAL_MIN_DATES and age <= days:
         return None
-    based = (f"{dates} visits ({record['first']} to {record['last']})" if dates > 1
-             else f"1 visit ({record['last']})")
-    return (f"Provisional draft: based on {based}, the latest {age} days ago. "
-            "Please check the questions below before approving.")
+    # The reason that applies (TEST_RUN_2026-11-30 item 2): "based on 14 visits"
+    # read as if the record were too small when only the latest visit was old.
+    last_day = str(record["last"])[:10]
+    old = age > days
+    if dates < PROVISIONAL_MIN_DATES:
+        why = f"only 1 visit ({last_day}), {age} days ago." if old else f"only 1 visit ({last_day})."
+    else:
+        why = f"the latest visit was {age} days ago ({last_day}), so the record may be out of date."
+    return f"Provisional draft: {why} Please check the questions below before approving."
 
 
 def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
@@ -224,8 +244,10 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     plan_store.pending_superseded(db, patient_id)
     provisional = provisional_line(patient.get("record"), today or date.today(),
                                    load_reference(db).latest_visit_days())
+    items = ask_items(db, codes, patient, assessment)
 
-    def save(source: str, exercises: list[dict], instructions: str, reason: str) -> PlanProposal:
+    def save(source: str, exercises: list[dict], instructions: str, reason: str,
+             asks: list[str] | None = None) -> PlanProposal:
         if provisional:  # the draft is still made: the doctor decides (fix 12)
             reason = f"{provisional}\n{reason}"
         weekly = plan_store.minutes_per_week(exercises)
@@ -238,7 +260,8 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         proposal = PlanProposal(
             patient_id=patient_id, assessment_id=assessment["id"], kind="update" if current else "starter",
             source=source, instructions=instructions, exercises=exercises, reason=reason, conditions=codes,
-            ask_first=([provisional] if provisional else []) + ask_first(db, codes, patient, assessment),
+            # The provisional line stays in the reason only (fix 17 A): it is not a question.
+            ask_first=rules_asks(db, items, exercises) if asks is None else asks,
             changes=plan_store.exercise_changes(current.exercises, exercises) if current and exercises else [],
             based_on_plan_id=current.id if current else None)
         db.add(proposal)
@@ -260,7 +283,7 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
 
     try:
         # No condition advice for the AI: the code adds it (patient_instructions()).
-        answer = ask_ai(assessment, patient, allowed)
+        answer = ask_ai(assessment, patient, allowed, questions_for_ai(items))
         known = _numbers(" ".join(str(patient.get(k) or "") for k in ("age", "bmi")))  # the AI may quote these
         exercises, problems = _from_ai(answer, allowed, known)
         problems += plan_store.violations(db, exercises, codes, readings) if not problems else []
@@ -269,8 +292,9 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         answer, problems = None, [f"the AI was unavailable ({type(exc).__name__})"]
     if not problems:
         reason = "\n".join([answer.reason.strip(), *profile_rules,
-                            "Doses are the reviewed starting doses from the safety rules."])
-        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises, readings), reason)
+                            DOSES_LINE])
+        return save("ai", exercises, patient_instructions(db, codes, answer.instructions, exercises, readings), reason,
+                    tidy_asks(db, items, exercises, answer.ask, known))
 
     log.warning("AI draft not used for patient %s: %s", patient_id, "; ".join(problems))
     exercises, profile_rules = plan_store.starter_exercises(db, codes, patient.get("age"), patient.get("bmi"), readings=readings)
@@ -319,10 +343,23 @@ def patient_instructions(db: Session, codes: list[str], opening: str, exercises:
 # patient of a kind (data/ask_before_approving.csv), not the AI's varying
 # "missing" list, plus the rules' own items for this patient that ask the
 # doctor to check something (leg pain, a height that changed, dizziness).
+#
+# Fix 17 A (2026-12-01): the rules pick, the AI merges and words. Code builds
+# every question (ask_items); the must-keep ones (`keep` in the CSVs, a repeat
+# BP) are always shown first in their own wording; a question with `only_if`
+# is shown only when the draft has such an exercise. The AI, in the call that
+# picks the exercises, merges and shortens the rest (tidy_asks), and code
+# checks its list: a question it doesn't cover comes back as it was, a line
+# with a number not in its sources is replaced by them. AI down: the code's
+# list as it is (rules_asks).
 _ASKS = re.compile(r"please ask about it|please check the height|please check it has passed", re.I)
+MAX_ASKS = 10  # the AI's own questions are cut first to stay within this; ours never are
+MAX_OWN_ASKS = 2  # questions the AI may add of its own
+MAX_ASK_CHARS = 200  # a longer AI line is replaced by the questions it came from
 
 
-def ask_first(db: Session, codes: list[str], patient: dict, assessment: dict) -> list[str]:
+def ask_items(db: Session, codes: list[str], patient: dict, assessment: dict) -> list[dict]:
+    """Every question for this patient, in order: [{text, keep, only_if}]."""
     age, sex, bmi = patient.get("age"), str(patient.get("sex") or "").upper(), patient.get("bmi")
     groups = {"all", *codes}
     if age is not None and age >= plan_store.OLDER_AGE:
@@ -331,14 +368,92 @@ def ask_first(db: Session, codes: list[str], patient: dict, assessment: dict) ->
         groups.add("bmi30")
     if sex.startswith("F") and age is not None and 18 <= age <= 49:
         groups.add("women18_49")
-    questions = [q.question for q in db.scalars(select(AskQuestion).order_by(AskQuestion.id))
+    # as_is: written by code, never reworded by the AI (the height question)
+    item = lambda text, keep=False, only_if="", as_is=False: {"text": text, "keep": bool(keep),
+                                                              "only_if": only_if or "", "as_is": as_is}
+    questions = [item(q.question, q.keep, q.only_if) for q in db.scalars(select(AskQuestion).order_by(AskQuestion.id))
                  if groups & {w.strip() for w in q.who.split("|")}]
     repeat = repeat_bp(db, codes, assessment)
     # Fix 16: a condition's missing reading comes first ("order a fasting sugar or HbA1c").
-    missing = [c.ask for c in condition_cards.missing(condition_cards.load(db), codes, assessment.get("readings"))
-               if c.ask]
-    own = [f"From the record: {c}" for c in assessment.get("concerns") or [] if _ASKS.search(c)]
-    return list(dict.fromkeys([*missing, *questions, *([repeat] if repeat else []), *own]))
+    missing = [item(c.ask, c.keep, c.only_if)
+               for c in condition_cards.missing(condition_cards.load(db), codes, assessment.get("readings")) if c.ask]
+    own = [item(height_question(c), as_is=True) if height_question(c) else item(f"From the record: {c}")
+           for c in assessment.get("concerns") or [] if _ASKS.search(c)]
+    out = {}
+    for i in [*missing, *questions, *([item(repeat, keep=True)] if repeat else []), *own]:
+        out.setdefault(i["text"], i)
+    return list(out.values())
+
+
+def _fits(db: Session, only_if: str, exercises: list[dict]) -> bool:
+    """True when the draft has an exercise for each part of `only_if`
+    ("activity_type=wall_pushup", "position=floor"); always for an empty one."""
+    parts = condition_cards.parse_leave_out(only_if)
+    if not parts:
+        return True
+    kinds = [x["activity_type"] for x in exercises]
+    rows = {e.activity_type: e for e in db.scalars(select(Exercise).where(Exercise.activity_type.in_(kinds)))}
+    value = lambda kind, prop: kind if prop == "activity_type" else getattr(rows.get(kind), prop, None)
+    return all(any(value(k, prop) in values for k in kinds) for prop, values in parts)
+
+
+def questions_for_ai(items: list[dict]) -> dict:
+    """{keep: shown as they are, the AI must not repeat them; tidy: numbered
+    for the AI to merge and shorten}. Not sent: a question with only_if (code
+    decides it from the exercises) or as_is (code's own wording: the height)."""
+    return {"keep": [i["text"] for i in items if i["keep"]],
+            "tidy": [i["text"] for i in items if not i["keep"] and not i["only_if"] and not i.get("as_is")]}
+
+
+def rules_asks(db: Session, items: list[dict], exercises: list[dict]) -> list[str]:
+    """The code's list (rules draft, doctor draft): the must-keep questions
+    first, then the rest in order, each only if it fits the draft."""
+    fit = [i for i in items if _fits(db, i["only_if"], exercises)]
+    return [i["text"] for i in fit if i["keep"]] + [i["text"] for i in fit if not i["keep"]]
+
+
+def tidy_asks(db: Session, items: list[dict], exercises: list[dict], ai_asks: list[AIAsk] | None,
+              known: set[str] = frozenset()) -> list[str]:
+    """The AI draft's list: the must-keep questions, then the AI's merged
+    questions, then every question it didn't cover, as it was. An AI line
+    with a number not in its sources (or the patient's age or BMI), or too
+    long, is replaced by its sources. Its own questions (no sources) are at
+    most MAX_OWN_ASKS, and are the only ones cut to stay within MAX_ASKS."""
+    keep = [i["text"] for i in items if i["keep"] and _fits(db, i["only_if"], exercises)]
+    tidy = questions_for_ai(items)["tidy"]
+    any_number = set(known).union(*(_numbers(t) for t in tidy))
+    seen, covered, out = {_key(t) for t in keep}, set(), []  # out: (text, from the AI's own)
+
+    def add(text: str, own: bool = False) -> None:
+        if _key(text) not in seen:
+            seen.add(_key(text))
+            out.append((text, own))
+
+    for a in ai_asks or []:
+        text = " ".join((a.question or "").split())
+        sources = [n for n in dict.fromkeys(a.sources) if 1 <= n <= len(tidy) and n not in covered]
+        if not text or (a.sources and not sources):  # empty, or numbers that aren't questions / already used
+            continue
+        if not a.sources:  # a question of the AI's own
+            if (sum(own for _, own in out) < MAX_OWN_ASKS and len(text) <= MAX_ASK_CHARS
+                    and _numbers(text) <= any_number):
+                add(text, own=True)
+            continue
+        covered.update(sources)
+        allowed = set(known).union(*(_numbers(tidy[n - 1]) for n in sources))
+        if len(text) <= MAX_ASK_CHARS and _numbers(text) <= allowed:
+            add(text)
+        else:
+            log.warning("AI question replaced by its sources: %r", text)
+            for n in sources:
+                add(tidy[n - 1])
+    number = {t: n for n, t in enumerate(tidy, 1)}
+    for i in items:  # every question the AI didn't cover, and the only_if ones that fit, in our order
+        if not i["keep"] and number.get(i["text"]) not in covered and _fits(db, i["only_if"], exercises):
+            add(i["text"])
+    while len(keep) + len(out) > MAX_ASKS and any(own for _, own in out):
+        out.pop(max(n for n, (_, own) in enumerate(out) if own))
+    return keep + [t for t, _ in out]
 
 
 def repeat_bp(db: Session, codes: list[str], assessment: dict) -> str | None:
