@@ -156,6 +156,23 @@ def proposal_dict(p: PlanProposal | None, full: bool = False) -> dict | None:
 EVIDENCE_NAMES = {"bp_controlled": "BP", "diabetes_controlled": "Diabetes", "asthma_controlled": "Asthma"}
 
 
+# Short labels for an exercise's why, "BP: … · Weight: …" (fix 17 C, shortened 2026-12-01: the doctor
+# reads it in seconds). Codes not here use the plain name without brackets.
+WHY_LABELS = {**EVIDENCE_NAMES, "obesity": "Weight", "skin_fungal": "Tinea", "skin_dermatitis": "Skin",
+              "chronic_back_pain": "Back", "herniated_disk": "Back", "degenerative_disc": "Back",
+              "spinal_stenosis": "Back", "spondylosis": "Back", "arthritis_knee": "Knee", "arthritis_hip": "Hip",
+              "hand_pain": "Hands", "carpal_tunnel": "Hands", "prediabetes": "Prediabetes",
+              "high_cholesterol": "Cholesterol", "hypothyroid": "Thyroid", "bursitis": "Hip",
+              "sprain_strain": "Sprain", "depression": "Mood", "anxiety": "Mood", "pcos": "PCOS", "gout": "Gout"}
+
+
+def condition_labels(db: Session, codes: list[str]) -> dict[str, str]:
+    """Short labels for an exercise's why (fix 17 C): "BP", "Weight", "Tinea"…,
+    else the plain name without brackets."""
+    return {c.code: WHY_LABELS.get(c.code) or re.sub(r"\s*\(.*?\)", "", c.display_name)
+            for c in db.scalars(select(Condition).where(Condition.code.in_(codes)))}
+
+
 def approved_exercises(db: Session, codes: list[str]) -> list[dict]:
     """Exercises allowed for *every* condition. Fails closed: a "refer"
     condition allows nothing; a missing rule means not approved; "avoid" for
@@ -179,7 +196,10 @@ def approved_exercises(db: Session, codes: list[str]) -> list[dict]:
         approved.append({"activity_type": ex.activity_type, "display_name": ex.display_name,
                          "unit": ex.amount_unit, "default_sets": ex.default_sets,
                          "default_amount": ex.default_amount, "verdict": "modify" if notes else "safe",
-                         "notes": notes, "benefits": benefits})
+                         "notes": notes, "benefits": benefits,
+                         # per condition, for checking the AI's "why" part by part (fix 17 C)
+                         "benefit_by_code": {code: by_condition[code].benefit for code in codes
+                                             if code in by_condition and by_condition[code].benefit}})
     return approved
 
 
@@ -271,6 +291,7 @@ def candidates_detail(db: Session, codes: list[str], age: int | None, bmi: float
                     # research lines, per condition; one about older people only at OLDER_AGE+ (fix 09)
                     "verdict": e["verdict"], "days_per_week": by_type[e["activity_type"]].days_per_week,
                     "effort": by_type[e["activity_type"]].effort, "benefits": [b for b in e["benefits"] if older or "older people" not in b],
+                    "benefit_by_code": {c: b for c, b in e["benefit_by_code"].items() if older or "older people" not in b},
                     # for plan_slots(): the exercise's type, body part and usefulness for these conditions
                     "exercise_type": ex.exercise_type, "body_part": ex.body_part or "",
                     "rank": (ranks.get(e["activity_type"]) or 99, ex.priority_order)})

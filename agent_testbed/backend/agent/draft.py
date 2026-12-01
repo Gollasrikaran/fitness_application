@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 
 from agent.assess import run_assessment
 from agent.conditions import load_reference
-from agent.routing import _record_span, height_question
+from agent.routing import AI_SEVERE, _record_span, height_question
 from agent.llm import ask_structured
 from agent.prompts import DRAFT
 from app.source import clinic
@@ -42,9 +42,16 @@ from store.models import AskQuestion, Condition, Exercise, PlanProposal
 log = logging.getLogger("agent.draft")
 
 
+class AIWhyPart(BaseModel):
+    condition: str = Field(description="The condition's code, from PATIENT's conditions")
+    text: str = Field(description="One short sentence: what this exercise does for that condition")
+
+
 class AIPick(BaseModel):
     activity_type: str
-    why: str = Field(description="One line for the doctor")
+    # Fix 17 C (2026-12-01): the why in parts, one per condition the exercise helps, most important first
+    parts: list[AIWhyPart] = Field(default_factory=list)
+    why: str = ""  # the one-line why before fix 17 C, still read when there are no parts
 
 
 class AIAsk(BaseModel):
@@ -70,7 +77,13 @@ class AIDraft(BaseModel):
 def _option(e: dict) -> str:
     return (f"{e['activity_type']}: {e['name']}, {e['sets']} x {e['amount']:g} {e['unit']}"
             + (f" (CAUTION: {e['notes']})" if e["notes"] else "")
-            + (f" (EVIDENCE: {'; '.join(e['benefits'])})" if e.get("benefits") else ""))
+            + _evidence(e))
+
+
+def _evidence(e: dict) -> str:
+    """The option's research lines, per condition code (fix 17 C: each why part is checked against its own)."""
+    by_code = e.get("benefit_by_code") or {}
+    return "".join(f" (EVIDENCE {code}: {text})" for code, text in by_code.items())
 
 
 def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], facts: dict | None = None) -> AIDraft:
@@ -83,8 +96,8 @@ def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], facts: dict | 
                       for i, (name, options) in enumerate(slots, 1))
     core = plan_store.core_exercise(allowed)
     core_line = (f"CORE: {core['activity_type']} ({core['name']}) is the main exercise of the plan; the rules put it "
-                 f"first themselves. Return it once, with its why"
-                 + (f" (EVIDENCE: {'; '.join(core['benefits'])})" if core.get("benefits") else "")
+                 f"first themselves. Return it once, with its parts"
+                 + _evidence(core)
                  + f"; return no other of {', '.join(plan_store.CORE_AEROBIC)}.\n" if core else "")
     facts = facts or {}
     asked = "\n".join(f"- {q}" for q in facts.get("keep", [])) or "(none)"
@@ -114,17 +127,21 @@ def _key(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch.isalnum())
 
 
-CORE_WHY = "Main exercise of the plan, always first (set by the safety rules)."
-# What each part of the plan trains, for an exercise with no research line for
-# the patient's conditions (fix 09, 2026-11-20): says what it works, claims
-# nothing about an illness.
-NO_EVIDENCE = "No research line for this patient's conditions; chosen by the safety rules."
+CORE_WHY = "The main exercise of the plan."
+# What each part of the plan trains, for an exercise with no checked AI part
+# and no research line (fix 09, 2026-11-20): says what it works, claims
+# nothing about an illness. Fix 17 C: no internal note ("chosen by the safety
+# rules") any more.
 SLOT_WORKS = {"leg strength": "Leg strength: works the leg muscles used to stand up and walk.",
               "upper-body strength": "Upper-body strength: works the arm, shoulder and chest muscles.",
               "balance": "Balance: trains steadiness on the feet.",
               "breathing": "Breathing: slow, controlled breathing to end the session.",
               "hand": "Hand: keeps the fingers, thumb and wrist moving.",
-              "other": "Completes the plan: the next best option the safety rules allow."}
+              "other": "Completes a balanced plan."}
+WHY_PART_CHARS = 70  # a few words; a longer AI part is dropped (shortened 2026-12-01: too much to read)
+# Claims an exercise can't make (fix 17 C): a part with one is dropped.
+_CLAIMS = re.compile(r"\b(?:cure[sd]?|curing|prevent(?:s|ed|ing|ion)?|treat(?:s|ed|ing|ment)?|"
+                     r"revers(?:e|es|ed|ing)|heal(?:s|ed|ing)?)\b", re.I)
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 
 
@@ -133,27 +150,43 @@ def _numbers(text: str) -> set[str]:
     return {f"{float(n):g}" for n in _NUMBER.findall(text or "")}
 
 
-def _why(e: dict, slot: str | None, ai_line: str | None, known: set[str] = frozenset()) -> str:
-    """The exercise's "why" for the doctor (plan C, 2026-11-17). The AI writes
-    it, with our research (data/exercise_benefits.csv, the option's EVIDENCE)
-    as its only source of health facts. Every number in the AI's line must
-    be in that evidence or the patient's own data (`known`: age, BMI);
-    otherwise the line is dropped as possibly invented, and our research line
-    is shown. An exercise with no research line for the patient's conditions
-    never gets the AI's line (fix 09, option A: "helps you stay calm" for
-    03cf014c had no source): it gets what its part of the plan trains."""
-    evidence = "; ".join(e.get("benefits") or [])
-    if not evidence:
-        if slot is None:
-            return CORE_WHY
-        return f"{SLOT_WORKS.get(slot, SLOT_WORKS['other'])} {NO_EVIDENCE}"
-    if ai_line and _numbers(ai_line) <= _numbers(evidence) | set(known):
-        return ai_line
-    return evidence + "."
+def why_parts(e: dict, parts: list[AIWhyPart] | None, codes: list[str], labels: dict[str, str],
+              known: set[str] = frozenset()) -> list[str]:
+    """The AI's checked parts, "For BP: …" (fix 17 C, 2026-12-01): one per
+    condition of the patient (never a concern), in the AI's order; every
+    number from that condition's research line for this exercise
+    (data/exercise_benefits.csv) or the patient's age / BMI; no claim words
+    (cure, prevent, treat…); at most WHY_PART_CHARS. A part that fails is dropped."""
+    evidence, real, out, seen = e.get("benefit_by_code") or {}, set(codes) - {"none"}, [], set()
+    for p in parts or []:
+        code, text = p.condition.strip(), " ".join(p.text.split()).rstrip(".")
+        if (code in real and code not in seen and text and len(text) <= WHY_PART_CHARS
+                and not _CLAIMS.search(text) and _numbers(text) <= _numbers(evidence.get(code, "")) | set(known)):
+            seen.add(code)
+            text = text if text[:2].isupper() else text[0].lower() + text[1:]  # "BMI …" stays, "Builds …" -> "builds …"
+            out.append(f"{labels.get(code, code)}: {text}")
+        elif text:
+            log.warning("Why part dropped for %s (%s): %r", e.get("activity_type"), code, text)
+    return out
 
 
-def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
-             ) -> tuple[list[dict], list[str]]:
+def _why(e: dict, slot: str | None, ai_line: str | None, known: set[str] = frozenset(),
+         parts: list[AIWhyPart] | None = None, codes: list[str] = (), labels: dict[str, str] | None = None) -> str:
+    """The exercise's "why" for the doctor. Fix 17 C (2026-12-01): the AI's
+    checked parts per condition (why_parts), a few words each, e.g. "BP:
+    lowers resting BP about 4-5 mmHg · Weight: burns energy". With none, the
+    short line of its part of the plan. `ai_line` (the one-line why before
+    fix 17 C) is no longer shown: kept so old callers still work."""
+    checked = why_parts(e, parts, list(codes), labels or {}, known)
+    if checked:
+        return " · ".join(checked)
+    # No checked part (rules draft, or every part dropped): a short plain line, not
+    # our long research sentence (2026-12-01: too much to read; it stays in exercise_benefits.csv).
+    return CORE_WHY if slot is None else SLOT_WORKS.get(slot, SLOT_WORKS["other"])
+
+
+def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset(), codes: list[str] = (),
+             labels: dict[str, str] | None = None) -> tuple[list[dict], list[str]]:
     """The balanced plan with the AI's choice in each slot, at the rules'
     doses (store.plans.balanced_plan). Returns (exercises, problems); each
     exercise carries its own "why" for the doctor (shown under the exercise
@@ -171,12 +204,12 @@ def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
     # 6959e408 on 2026-11-17): that part's best fit, which the rules would
     # have chosen anyway.
     by_name |= {_key(name): options[0]["activity_type"] for name, options in slots}
-    picks, whys, problems = {}, {}, []
+    picks, whys, parts, problems = {}, {}, {}, []
     for pick in answer.exercises:
         kind = pick.activity_type.strip()
         kind = kind if kind in slot_of or kind in plan_store.CORE_AEROBIC else by_name.get(_key(kind), kind)
         if core and kind == core["activity_type"]:
-            whys[kind] = pick.why.strip()
+            whys[kind], parts[kind] = pick.why.strip(), pick.parts
         elif kind in plan_store.CORE_AEROBIC:
             continue  # another walking-type exercise: the core already covers it
         elif kind not in slot_of:
@@ -185,7 +218,7 @@ def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
             problems.append(f"{kind}: a second pick for the {slot_of[kind]} part of the plan")
         else:
             picks[slot_of[kind]] = kind
-            whys[kind] = pick.why.strip()
+            whys[kind], parts[kind] = pick.why.strip(), pick.parts
     if not answer.exercises:
         problems.append("no exercises picked")
     if not answer.instructions.strip():
@@ -193,7 +226,7 @@ def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
     chosen = plan_store.balanced_plan(allowed, picks)
     return [{**plan_store.plan_entry(e),
              "why": _why(e, None if e is core else slot_of.get(e["activity_type"]), whys.get(e["activity_type"]),
-                         known)}
+                         known, parts.get(e["activity_type"]), codes, labels)}
             for e in chosen], problems
 
 
@@ -290,18 +323,21 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         return doctor([f"No exercise is allowed for this patient: {label}", *profile_rules])
     known = _numbers(" ".join(str(patient.get(k) or "") for k in ("age", "bmi")))  # the AI may quote these
     concerns = [c for c in assessment.get("concerns") or [] if not c.lower().startswith("medicine:")]
+    # The AI rated it severe (option B, 2026-12-01): a warning, first on the draft, not one of the concerns listed.
+    warnings = [c for c in concerns if c.startswith(AI_SEVERE)]
+    concerns = [c for c in concerns if not c.startswith(AI_SEVERE)]
 
     def why(exercises: list[dict], answer: AIDraft | None, first: list[str]) -> str:
         return why_this_draft(codes, names, left_out, profile_rules, concerns, answer, known, exercises,
                               plan_store.review_days(db),
-                              [*([provisional_short(provisional)] if provisional else []), *first],
+                              [*warnings, *([provisional_short(provisional)] if provisional else []), *first],
                               patient.get("eligibility_note"))
 
     try:
         # No condition advice for the AI: the code adds it (patient_instructions()).
         answer = ask_ai(assessment, patient, allowed,
                         {**questions_for_ai(items), "left_out": [g["line"] for g in left_out]})
-        exercises, problems = _from_ai(answer, allowed, known)
+        exercises, problems = _from_ai(answer, allowed, known, codes, plan_store.condition_labels(db, codes))
         problems += plan_store.violations(db, exercises, codes, readings) if not problems else []
     except Exception as exc:  # the rules draft the plan instead
         log.error("Draft AI call failed for patient %s: %s", patient_id, exc)
@@ -444,7 +480,9 @@ def patient_instructions(db: Session, codes: list[str], opening: str, exercises:
 # checks its list: a question it doesn't cover comes back as it was, a line
 # with a number not in its sources is replaced by them. AI down: the code's
 # list as it is (rules_asks).
-_ASKS = re.compile(r"please ask about it|please check the height|please check it has passed", re.I)
+# "please check the weight": the weight slip (fix 16a), asked since 2026-12-01 (6959e408's 71 kg on 10 Jul).
+_ASKS = re.compile(r"please ask about it|please check the height|please check the weight|please check it has passed",
+                   re.I)
 MAX_ASKS = 10  # the AI's own questions are cut first to stay within this; ours never are
 MAX_OWN_ASKS = 2  # questions the AI may add of its own
 MAX_ASK_CHARS = 200  # a longer AI line is replaced by the questions it came from

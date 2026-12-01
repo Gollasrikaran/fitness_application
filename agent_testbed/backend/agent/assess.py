@@ -279,7 +279,19 @@ def checked_severe(ai: AIAssessment, record: dict) -> dict | None:
         return None
     if not has_phrase(words(" | ".join(_strings(_quotable(record)))), words(because.quote)):
         return None
-    return because.model_dump()
+    # 2026-12-01 (middle way): only a reason from a doctor's diagnosis stops the
+    # draft (routing.finalize). Checked in the diagnosis texts themselves, not
+    # taken from the AI's own "where".
+    return {**because.model_dump(), "from_diagnosis": has_phrase(words(" | ".join(diagnosis_texts(record))),
+                                                                 words(because.quote))}
+
+
+DIAGNOSIS_FIELDS = ("diagnosis_provisional", "diagnosis_confirmed")
+
+
+def diagnosis_texts(record: dict) -> list[str]:
+    """Every visit diagnosis the AI read (provisional or confirmed)."""
+    return [str(v[k]) for v in record.get("visits") or [] for k in DIAGNOSIS_FIELDS if v.get(k)]
 
 # The AI's free text must not say whether BP, sugar or asthma is under control:
 # the rules decide that, and the conditions list shows it. The prompt says so,

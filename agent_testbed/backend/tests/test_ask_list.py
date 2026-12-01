@@ -210,3 +210,13 @@ def test_heights_that_change_no_rule_are_not_asked(db):
                                           ("2026-07-31", 162.0)))
     p = draft(db, ["none"], WOMAN, ai_tidying(lambda n: []), concerns=[line])
     assert not any("height" in x.lower() for x in p.ask_first)
+
+
+def test_a_weight_slip_is_asked(db):
+    """6959e408 (1 Dec): "Please check the weight" was shown under Concerns only."""
+    slip = ("Weight recorded as 71 kg on 2026-07-10, between 78 kg (2026-06-15) and 77 kg (2026-07-14). "
+            "Please check the weight (a recording slip, or a real change).")
+    short = "Was the 71 kg on 2026-07-10 a recording slip?"
+    p = draft(db, ["none"], MAN_BMI_31, ai_tidying(lambda n: [(short, [n(f"From the record: {slip}")])]),
+              concerns=[slip])
+    assert short in p.ask_first

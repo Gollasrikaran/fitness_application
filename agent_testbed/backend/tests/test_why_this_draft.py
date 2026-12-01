@@ -157,3 +157,11 @@ def test_a_long_concern_list_keeps_the_first_four(db):
     p = draft([BP_ABOVE], db, ai(GOOD, noted=noted), concerns=concerns)
     assert ("Also noted: leg muscle pain (14 Jul), weakness (20 Jul), pulse of 90 or above at 5 visits, height 158 cm "
             "or 165 cm, and more under Concerns. These don't change the exercises" in p.reason)
+
+
+def test_an_ai_severe_warning_comes_first_and_is_not_an_also_noted_concern(db):
+    """Option B (2026-12-01): the AI's "severe" is a warning on top of the draft, never a stop."""
+    warning = 'AI suggests a doctor writes this plan: weakness and leg pain ("weakness", visit 2026-07-20, complaint)'
+    p = draft([BP_ABOVE], db, ai(GOOD), concerns=[warning])
+    assert p.source == "ai" and p.reason.splitlines()[0] == warning
+    assert "Also noted" not in p.reason

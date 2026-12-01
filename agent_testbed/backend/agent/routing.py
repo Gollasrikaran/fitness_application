@@ -63,6 +63,8 @@ def _low_bp_concerns(context: dict) -> list[str]:
 # latest height, so a typing error changes which BMI rules apply (6959e408:
 # 158 cm now, 165 cm in May and June: BMI 31.2 or 28.7). The doctor sees both.
 HEIGHT_DIFFERS_CM = 2
+# The AI rated the case severe, not from a diagnosis (2026-12-01): a warning shown first on the draft, not a stop.
+AI_SEVERE = "AI suggests a doctor writes this plan"
 
 
 def _height_concerns(context: dict) -> list[str]:
@@ -550,15 +552,22 @@ def finalize(context: dict, ref: Reference, rules: RuleResult, ai: dict | None,
     reasons += _card_stops(context, ref, list(grouped), today or context.get("as_of"))
     ai_severity = ai["severity"] if ai is not None else "moderate"
     if ai_severity == "severe":
-        # Fix 15 (2026-11-21): an AI "severe" stops the AI draft only with a reason
-        # quoted from the record (checked in agent/assess.py → checked_severe());
-        # without one it is a concern for the doctor. Rule-based reasons never change.
+        # 2026-12-01 (middle way): an AI "severe" stops the draft only when its
+        # reason is quoted from a doctor's diagnosis (agent/assess.py →
+        # checked_severe(): "from_diagnosis", checked in the diagnosis texts),
+        # e.g. cirrhosis or pancytopenia our aliases don't know (dry run,
+        # October). Any other reason, or none, is a warning on top of the
+        # draft: 6959e408 was moderate 3 times and severe once on the same
+        # record, on the complaint word "weakness". Complaints that matter
+        # already stop by rule (data/warning_complaints.csv).
         because = ai.get("severe_because")
-        if because:
-            reasons.append(f"AI rated it severe: {ai['problem']} (\"{because['quote']}\", {because['where']})")
+        if because and because.get("from_diagnosis"):
+            reasons.append(f"AI rated it severe from a diagnosis: {ai['problem']} "
+                           f"(\"{because['quote']}\", {because['where']})")
         else:
-            concerns.append(f"The AI rated this case severe but gave no reason found in the record: "
-                            f"{ai['problem']}. Please check.")
+            concerns.insert(0, f"{AI_SEVERE}: {ai['problem']}"
+                            + (f" (\"{because['quote']}\", {because['where']})" if because
+                               else " (no reason found in the record)"))
             ai_severity = "moderate"
 
     reasons = list(dict.fromkeys(reasons))  # the clinic can hold the same flag twice

@@ -234,3 +234,19 @@ def test_a_fungal_patients_leg_slot_has_no_floor_exercise(db):
     s, allowed = slots(db, ["asthma_controlled", "skin_fungal"])
     assert not {e["activity_type"] for e in allowed} & FLOOR
     assert s["leg strength"] and not set(s["leg strength"]) & FLOOR
+
+
+# ── Serious illnesses the AI used to catch alone (2026-12-01, middle way) ──
+
+@pytest.mark.parametrize("text", [
+    "Cirrhosis of liver", "Chronic liver disease", "Jaundice", "Hepatitis B", "Pancytopenia under evaluation",
+    "Carcinoma breast", "Ca cervix, malignancy", "Brain tumour", "Metastatic disease", "On dialysis",
+    "Chronic renal failure", "ESRD", "Pulmonary tuberculosis", "Koch's abdomen",
+])
+def test_serious_illnesses_send_the_plan_to_a_doctor(ref, text):
+    assert "other_unlisted" in found(ref, diagnosis=text)[0]
+
+
+def test_everyday_words_are_not_serious_illnesses(ref):
+    for text in ("Weakness", "Generalised weakness", "Anaemia", "Liver function test advised", "Kidney stone"):
+        assert "other_unlisted" not in found(ref, diagnosis=text)[0], text

@@ -127,14 +127,57 @@ function readingsText(readings) {
   return [...seen, none].filter(Boolean).join(" · ") + extra;
 }
 
+// The dose as one plain row (fix 17 D, 2026-12-01), numbers still editable:
+//   minutes / km (1 set only): [10] min a day · [5] days a week · up to 45 min
+//   count:                     [2] rounds of [5] · [3] days a week · up to 3 × 12
+//   seconds:                   [2] × hold [10] sec, each side · [3] days a week · up to 3 × 30 sec
+// "up to" is the rules' limit (max_sets × max_amount): above it the doctor sees a warning.
+function DoseRow({ e, info, update }) {
+  const num = (k, value, min, max, int) => (
+    <input type="number" min={min} max={max} step={int ? "1" : "any"} value={value}
+           onChange={(ev) => update(k, (int ? parseInt(ev.target.value, 10) : parseFloat(ev.target.value)) || 0)} />
+  );
+  const sets = num("sets", e.sets, 1, undefined, true);
+  const amount = num("amount", e.amount, 0, undefined, false);
+  const days = num("days_per_week", e.days_per_week ?? info?.days_per_week ?? 3, 1, 7, true);
+  const side = info?.per_side ? ", each side" : "";
+  const single = info && info.max_sets === 1 && e.sets === 1; // walking, breathing: no "sets"
+  const unit = e.unit === "count" ? "" : ` ${e.unit}`;
+  const limit = !info ? null : single ? `up to ${info.max_amount}${unit}` : `up to ${info.max_sets} × ${info.max_amount}${unit}`;
+  return (
+    <div className="dose small">
+      {single ? (
+        <>{amount}<span>{e.unit} a day{side}</span></>
+      ) : e.unit === "count" ? (
+        <>{sets}<span>rounds of</span>{amount}<span>{side}</span></>
+      ) : e.unit === "sec" ? (
+        <>{sets}<span>× hold</span>{amount}<span>sec{side}</span></>
+      ) : (
+        <>{sets}<span>×</span>{amount}<span>{e.unit}{side}</span></>
+      )}
+      <span>·</span>
+      {days}
+      <span>days a week</span>
+      {limit && <span className="muted">· {limit}</span>}
+    </div>
+  );
+}
+
 // A text of lines as a bulleted list (fix 17 B): one bullet per line, any leading "- " dropped.
 function Bullets({ text }) {
   const lines = (text || "").split("\n").map((l) => l.replace(/^\s*-\s+/, "").trim()).filter(Boolean);
   return (
     <ul>
-      {lines.map((l, i) => (
-        <li key={i}>{l}</li>
-      ))}
+      {lines.map((l, i) =>
+        // The AI rated the case severe (option B, 2026-12-01): a warning, never a stop, shown first and in bold.
+        l.startsWith("AI suggests a doctor writes this plan") ? (
+          <li key={i}>
+            <strong>⚠ {l}</strong>
+          </li>
+        ) : (
+          <li key={i}>{l}</li>
+        )
+      )}
     </ul>
   );
 }
@@ -293,28 +336,8 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
                 Remove
               </button>
             </div>
-            <div className="dose small">
-              <input type="number" min="1" step="1" value={e.sets}
-                     onChange={(ev) => update(i, "sets", parseInt(ev.target.value, 10) || 0)} />
-              <span>sets ×</span>
-              <input type="number" min="0" step="any" value={e.amount}
-                     onChange={(ev) => update(i, "amount", parseFloat(ev.target.value) || 0)} />
-              <span>
-                {e.unit}
-                {verdictOf(e.activity_type)?.per_side && " each side"}
-              </span>
-              <input type="number" min="1" max="7" step="1" value={e.days_per_week ?? verdictOf(e.activity_type)?.days_per_week ?? 3}
-                     onChange={(ev) => update(i, "days_per_week", parseInt(ev.target.value, 10) || 0)} />
-              <span>days a week</span>
-              {verdictOf(e.activity_type) && (
-                <span className="muted">
-                  usual max {verdictOf(e.activity_type).max_sets} × {verdictOf(e.activity_type).max_amount}
-                </span>
-              )}
-            </div>
-            {verdictOf(e.activity_type)?.effort && (
-              <div className="small muted">How hard: {verdictOf(e.activity_type).effort}</div>
-            )}
+            <DoseRow e={e} info={verdictOf(e.activity_type)} update={(k, v) => update(i, k, v)} />
+            {/* Fix 17 E (2026-12-01): no "How hard" on the doctor's card; the patient still sees it. */}
             {e.why && <div className="small muted why">Why: {e.why}</div>}
             <input className="small" value={e.notes} placeholder="Note for the patient (optional)"
                    onChange={(ev) => update(i, "notes", ev.target.value)} />
@@ -324,13 +347,7 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
           </div>
         ))}
         {exercises.length === 0 && <div className="small muted">No exercises yet.</div>}
-        {exercises.length > 0 && (
-          // Fix 14 (2026-11-20): the weekly dose; the research benefits come from about 150 minutes a week.
-          <div className="small muted">
-            Walking: {walkingMinutes(exercises)} minutes a week (research benefits at about 150). Reviewed 4 weeks
-            after approval.
-          </div>
-        )}
+        {/* Fix 17 (2026-12-01): the weekly walking line is gone; "Dose" in "Why this draft" says it. */}
         <select className="small" value="" onChange={(ev) => add(ev.target.value)} disabled={!unused.length}>
           <option value="">+ Add an exercise…</option>
           {unused.map((c) => (
@@ -364,12 +381,6 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
 
 const payload = (e) => ({ activity_type: e.activity_type, sets: e.sets, amount: e.amount, notes: e.notes || "",
                           ...(e.days_per_week ? { days_per_week: e.days_per_week } : {}) });
-// Walking-type minutes a week (as store.plans.minutes_per_week): minutes × sets × days.
-const WALKING = ["walk", "march_in_place", "seated_march", "running"];
-const walkingMinutes = (xs) =>
-  Math.round(xs.filter((e) => e.unit === "min" && WALKING.includes(e.activity_type))
-    .reduce((n, e) => n + e.amount * e.sets * (e.days_per_week || 0), 0));
-
 function CaseCard({ c, doctor, onChanged }) {
   const [note, setNote] = useState("");
   const [error, setError] = useState("");

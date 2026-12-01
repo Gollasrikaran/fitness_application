@@ -162,7 +162,7 @@ def test_walking_leads_an_ai_draft_even_when_the_ai_leaves_it_out(db):
                     ask_ai=ai_picking("slow_breathing", "march_in_place", "sit_to_stand"))
     kinds = [e["activity_type"] for e in p.exercises]
     assert p.source == "ai" and kinds[0] == "walk" and "march_in_place" not in kinds
-    assert p.exercises[0]["why"].startswith("BP: walking-type exercise at about 150 minutes a week lowers resting BP")
+    assert p.exercises[0]["why"] == "The main exercise of the plan."  # no AI parts: the short line (fix 17 C)
 
 
 def test_each_exercise_carries_its_own_why_not_the_reason(db):
@@ -179,7 +179,7 @@ def test_walking_is_not_repeated_when_the_ai_already_picked_it(db):
     p = build_draft(db, "p1", assessment(["bp_controlled"]), PATIENT,
                     ask_ai=ai_picking("sit_to_stand", "walk", "slow_breathing"))
     assert [e["activity_type"] for e in p.exercises].count("walk") == 1
-    assert p.exercises[0]["why"] == "helps"  # the AI's own line, no numbers (plan C)
+    assert p.exercises[0]["why"] == "The main exercise of the plan."  # the old one-line why is no longer shown
 
 
 # ── A balanced plan (2026-11-16; PENDING_CHANGES.md 1, options B + D) ────────
@@ -191,7 +191,7 @@ def test_a_slot_the_ai_leaves_out_gets_its_best_fit(db):
     assert [e["activity_type"] for e in p.exercises] == ["walk", *(slots[s][0] for s in
                                                                    ("leg strength", "upper-body strength", "balance")),
                                                          "slow_breathing"]
-    assert "lowers resting BP" in p.exercises[1]["why"]  # the slot's best fit, with our research line
+    assert p.exercises[1]["why"] == "Leg strength: works the leg muscles used to stand up and walk."
 
 
 def test_ai_writing_names_instead_of_ids_keeps_the_ai_draft(db):
@@ -201,7 +201,6 @@ def test_ai_writing_names_instead_of_ids_keeps_the_ai_draft(db):
                     ask_ai=ai_picking("walking", "Sit to Stand", "wall-pushup", "slow_breathing"))
     assert p.source == "ai", p.reason
     assert [e["activity_type"] for e in p.exercises][:3] == ["walk", "sit_to_stand", "wall_pushup"]
-    assert p.exercises[0]["why"] == "helps"
 
 
 def test_6959e408_gets_a_balanced_plan(db):
@@ -275,10 +274,9 @@ def test_without_evidence_the_why_says_what_the_part_of_the_plan_trains(db):
     slots = slot_options(db, ["pcos"])  # no research lines for PCOD
     p = build_draft(db, "p1", assessment(["pcos"]), PATIENT, ask_ai=ai_picking(slots["breathing"][0]))
     assert p.source == "ai"
-    assert p.exercises[-1]["why"] == ("Breathing: slow, controlled breathing to end the session. "
-                                      "No research line for this patient's conditions; chosen by the safety rules.")
+    assert p.exercises[-1]["why"] == "Breathing: slow, controlled breathing to end the session."  # no internal note (fix 17 C)
     assert p.exercises[1]["why"].startswith("Leg strength: works the leg muscles used to stand up and walk.")
-    assert p.exercises[0]["why"].startswith("Main exercise of the plan")
+    assert p.exercises[0]["why"] == "The main exercise of the plan."
     assert all(x["why"] != "helps" for x in p.exercises)  # the AI's line is never used without evidence
 
 
@@ -305,18 +303,15 @@ def ai_with_whys(whys):
     return ask
 
 
-def test_the_ai_line_may_quote_only_numbers_from_the_evidence_or_the_patient(db):
-    """Plan C (2026-11-17): the AI writes every why, with our research as its
-    only source of health facts. A number it made up drops its line."""
+def test_the_old_one_line_why_is_no_longer_shown(db):
+    """Fix 17 C (2026-12-01): the why comes in checked parts per condition
+    (tests/test_exercise_why.py); a one-line why is never shown."""
     p = build_draft(db, "p1", assessment(["bp_controlled"]), {"age": 57, "sex": "M", "bmi": 31.2},
-                    ask_ai=ai_with_whys({
-                        "walk": "Walking lowers resting BP by about 4-5 mmHg, which suits his BP.",  # from the evidence
-                        "sit_to_stand": "Leg strength lowers BP by 12 mmHg.",  # invented: dropped
-                        "slow_breathing": "Calming breathing for a 57-year-old with BMI 31.2."}))  # his own numbers
+                    ask_ai=ai_with_whys({"walk": "Walking lowers resting BP by about 4-5 mmHg, which suits his BP.",
+                                         "sit_to_stand": "Leg strength lowers BP by 12 mmHg."}))
     why = {e["activity_type"]: e["why"] for e in p.exercises}
-    assert why["walk"] == "Walking lowers resting BP by about 4-5 mmHg, which suits his BP."
-    assert why["sit_to_stand"].startswith("BP: strength exercise with movement")  # our line instead
-    assert why["slow_breathing"] == "Calming breathing for a 57-year-old with BMI 31.2."
+    assert why["walk"] == "The main exercise of the plan."
+    assert why["sit_to_stand"] == "Leg strength: works the leg muscles used to stand up and walk."
 
 
 def test_evidence_lines_use_short_condition_names(db):
@@ -377,7 +372,7 @@ def test_a_rules_draft_has_a_why_under_each_exercise_too(db):
     p = build_draft(db, "p1", assessment(["bp_controlled"]), PATIENT, ask_ai=ai_picking("no_such_exercise"))
     assert p.source == "rules"
     assert all(e["why"] for e in p.exercises)
-    assert "lowers resting BP" in p.exercises[0]["why"]  # our research line (no AI line)
+    assert p.exercises[0]["why"] == "The main exercise of the plan."  # short, no research sentence (fix 17 C)
 
 
 def test_the_draft_ai_never_sees_the_medicine_notes():

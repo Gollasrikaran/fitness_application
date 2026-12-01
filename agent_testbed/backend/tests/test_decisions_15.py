@@ -70,7 +70,19 @@ RECORD = {"visits": [{"date": "2026-10-06", "complaint": "Chest pain on walking 
 
 def test_a_reason_quoted_from_the_record_is_kept():
     assert checked_severe(answer("severe", "chest pain on walking"), RECORD) == {
-        "quote": "chest pain on walking", "where": "visit 2026-10-06, complaint"}
+        "quote": "chest pain on walking", "where": "visit 2026-10-06, complaint", "from_diagnosis": False}
+
+
+def test_from_diagnosis_is_checked_in_the_diagnosis_texts_not_taken_from_where():
+    """Middle way (2026-12-01): only a reason from a diagnosis stops the draft."""
+    record = {"visits": [{"date": "2026-10-06", "complaint": "weakness since 2 weeks",
+                          "diagnosis_provisional": "Pancytopenia, under evaluation"}]}
+    from_dx = AIAssessment(conditions=[], problem="p", body_area="general", severity="severe",
+                           severe_because=SevereReason(quote="pancytopenia", where="visit 2026-10-06, complaint"))
+    claims_dx = AIAssessment(conditions=[], problem="p", body_area="general", severity="severe",
+                             severe_because=SevereReason(quote="weakness", where="visit 2026-10-06, diagnosis"))
+    assert checked_severe(from_dx, record)["from_diagnosis"] is True
+    assert checked_severe(claims_dx, record)["from_diagnosis"] is False  # the AI's "where" doesn't count
 
 
 def test_a_reason_not_in_the_record_is_dropped():
