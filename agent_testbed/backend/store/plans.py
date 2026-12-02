@@ -143,7 +143,8 @@ def proposal_dict(p: PlanProposal | None, full: bool = False) -> dict | None:
         out |= {"instructions": p.instructions, "exercises": p.exercises, "changes": p.changes,
                 "minutes_per_week": minutes_per_week(p.exercises),
                 "ask_first": p.ask_first or [],
-                "reason": p.reason, "reason_details": p.reason_details or "", "conditions": p.conditions, "patient_note": p.patient_note,
+                "reason": p.reason, "reason_details": p.reason_details or "", "conditions": p.conditions,
+                "crossed_out": p.crossed_out or [], "patient_note": p.patient_note,
                 "review_note": p.review_note}
     return out
 
@@ -213,16 +214,18 @@ def _usefulness(db: Session, codes: list[str]) -> dict[str, int]:
 
 
 def candidates(db: Session, codes: list[str], age: int | None,
-               bmi: float | None, readings: dict | None = None) -> tuple[list[dict], list[str]]:
+               bmi: float | None, readings: dict | None = None,
+               card_codes: list[str] | None = None) -> tuple[list[dict], list[str]]:
     """Every exercise allowed for this patient, most suitable first, at its
     starting dose; and a line per provisional profile rule that changed them.
     Entries: {activity_type, name, unit, sets, amount, notes, verdict}."""
-    out, rules, _ = candidates_detail(db, codes, age, bmi, readings)
+    out, rules, _ = candidates_detail(db, codes, age, bmi, readings, card_codes)
     return out, rules
 
 
 def candidates_detail(db: Session, codes: list[str], age: int | None, bmi: float | None,
-                      readings: dict | None = None) -> tuple[list[dict], list[str], list[dict]]:
+                      readings: dict | None = None,
+                      card_codes: list[str] | None = None) -> tuple[list[dict], list[str], list[dict]]:
     """candidates(), and what the readings and the age / BMI rules left out,
     one group per reason: [{line, names}] (line: as in the rules lines), for
     "Why this draft" (fix 17 B). The safety grid's "avoid" per condition come
@@ -240,7 +243,7 @@ def candidates_detail(db: Session, codes: list[str], age: int | None, bmi: float
             groups.append({"line": f"Not advised for {display.get(code, code)}: {', '.join(avoided[code])}.",
                            "names": avoided[code]})
     approved = approved_exercises(db, codes)
-    blocked, reading_lines = reading_limits(db, codes, readings)
+    blocked, reading_lines = reading_limits(db, codes, readings, card_codes)
     names = {e["activity_type"]: e["display_name"] for e in approved}
     rules: list[str] = []
     for why in reading_lines:  # say what each reading rule took out of this patient's list
@@ -327,10 +330,10 @@ def days_text(days: int | None) -> str:
 
 
 def starter_exercises(db: Session, codes: list[str], age: int | None, bmi: float | None,
-                      readings: dict | None = None) -> tuple[list[dict], list[str]]:
+                      readings: dict | None = None, card_codes: list[str] | None = None) -> tuple[list[dict], list[str]]:
     """The rule-built plan (no AI): the balanced plan of plan_slots(), each
     slot's best fit; and a line per provisional profile rule that changed it."""
-    allowed, rules = candidates(db, codes, age, bmi, readings)
+    allowed, rules = candidates(db, codes, age, bmi, readings, card_codes)
     return [plan_entry(e) for e in balanced_plan(allowed)], rules
 
 
@@ -398,13 +401,13 @@ def core_exercise(allowed: list[dict]) -> dict | None:
 
 
 def violations(db: Session, exercises: list[dict], codes: list[str],
-               readings: dict | None = None) -> list[str]:
+               readings: dict | None = None, card_codes: list[str] | None = None) -> list[str]:
     """Why a draft breaks the safety rules; empty when it doesn't. Fails
     closed: an unknown exercise or condition, a missing rule, "avoid" for any
     condition, a "refer" condition, a dose outside 1..max, or an exercise
     the patient's readings rule out is a violation."""
     problems = []
-    blocked, _ = reading_limits(db, codes, readings)
+    blocked, _ = reading_limits(db, codes, readings, card_codes)
     conditions = {c.code: c for c in db.scalars(select(Condition).where(Condition.code.in_(codes)))}
     if not codes or set(codes) - set(conditions):
         problems.append(f"unknown condition codes: {sorted(set(codes) - set(conditions)) or 'none given'}")
@@ -591,19 +594,24 @@ def reading_text(metric: str, r: dict) -> str:
     return f"{value}{_UNITS.get(metric, '')} on {r['date']}"
 
 
-def reading_limits(db: Session, codes: list[str], readings: dict | None) -> tuple[dict[str, str], list[str]]:
+def reading_limits(db: Session, codes: list[str], readings: dict | None,
+                   card_codes: list[str] | None = None) -> tuple[dict[str, str], list[str]]:
     """What the patient's readings rule out: ({activity_type: why}, a line per
     rule that applies). Rules add up (a higher band also gets the lower
     bands'). No recent reading: no reading rule; a condition card's
     leave-out applies while its reading is not known (fix 16: diabetes with
-    no sugar or HbA1c: no vigorous; BP with no BP: no holding, no vigorous)."""
+    no sugar or HbA1c: no vigorous; BP with no BP: no holding, no vigorous).
+    `card_codes`: the conditions whose cards apply, when they differ from
+    `codes` (fix 17 F: a crossed-out condition stops counting for the grid,
+    but its missing-reading card still applies)."""
     readings = dict(readings or {})
     exercises = list(db.scalars(select(Exercise)))
     blocked: dict[str, str] = {}
     lines = []
     # Fix 16: a condition's reading is missing → not known (no number is assumed);
     # its card says what to leave out until a reading arrives.
-    for card in condition_cards.missing(condition_cards.load(db), codes, readings):
+    for card in condition_cards.missing(condition_cards.load(db), codes if card_codes is None else card_codes,
+                                        readings):
         if rules := condition_cards.leave_out(card):
             lines.append(card.missing_note)
             for e in exercises:
@@ -630,13 +638,14 @@ def _verdicts(db: Session, codes: list[str]) -> dict[str, dict[str, SafetyRule]]
     return rules
 
 
-def exercise_catalog(db: Session, codes: list[str], readings: dict | None = None) -> list[dict]:
+def exercise_catalog(db: Session, codes: list[str], readings: dict | None = None,
+                     card_codes: list[str] | None = None) -> list[dict]:
     """Every exercise, for the doctor's picker, with what the grid says for
     this patient: the strictest across the conditions ("avoid", "unreviewed"
     when a condition has no rule for it, "modify", "safe"), or "not advised"
     when the patient's readings rule it out."""
     rules = _verdicts(db, codes)
-    blocked, _ = reading_limits(db, codes, readings)
+    blocked, _ = reading_limits(db, codes, readings, card_codes)
     out = []
     for ex in db.scalars(select(Exercise).order_by(Exercise.priority_order)):
         by_condition = rules.get(ex.activity_type, {})
@@ -683,12 +692,12 @@ def doctor_exercises(db: Session, items: list[dict]) -> list[dict]:
 
 
 def doctor_warnings(db: Session, exercises: list[dict], codes: list[str],
-                    readings: dict | None = None) -> dict[str, list[str]]:
+                    readings: dict | None = None, card_codes: list[str] | None = None) -> dict[str, list[str]]:
     """Small warnings for the doctor, per exercise: marked avoid or not
     reviewed for one of the patient's conditions, ruled out by the patient's
     readings, or a dose above the usual maximum. Never blocks."""
     names = condition_names(db, codes)
-    blocked, _ = reading_limits(db, codes, readings)
+    blocked, _ = reading_limits(db, codes, readings, card_codes)
     rules = _verdicts(db, codes)
     by_type = {e.activity_type: e for e in db.scalars(select(Exercise))}
     out = {}
@@ -789,14 +798,44 @@ def review_summary(db: Session, doctor_id: str | None = None) -> dict:
             "rejections": rejections}
 
 
+# ── Condition buttons (fix 17 F, 2026-12-01) ────────────────────────────────
+
+def condition_buttons(db: Session, codes: list[str], names: dict[str, str], crossed: dict[str, dict],
+                      back: dict[str, str], readings: dict | None = None) -> dict:
+    """What the doctor's condition buttons show: per condition, what the
+    safety grid leaves out for it ("avoid"), whether it can be crossed out
+    (never a "refer" condition) and its state; and, apart, what the readings
+    and missing-reading cards leave out, which can't be crossed out (a new
+    reading changes them)."""
+    conditions = {c.code: c for c in db.scalars(select(Condition).where(Condition.code.in_(codes)))}
+    exercise_names = {e.activity_type: e.display_name for e in db.scalars(select(Exercise))}
+    avoided: dict[str, list[str]] = defaultdict(list)
+    for r in db.scalars(select(SafetyRule).where(SafetyRule.condition_code.in_(codes), SafetyRule.verdict == "avoid")
+                        .order_by(SafetyRule.activity_type)):
+        avoided[r.condition_code].append(exercise_names.get(r.activity_type, r.activity_type))
+    out = []
+    for code in codes:
+        c = conditions.get(code)
+        if c is None or code == "none":
+            continue
+        out.append({"code": code, "name": names.get(code) or c.display_name,
+                    "crossable": c.bucket == "supported", "left_out": avoided.get(code, []),
+                    "crossed": crossed.get(code), "back": back.get(code)})
+    blocked, lines = reading_limits(db, codes, readings)
+    fixed = [{"line": line, "left_out": [exercise_names[k] for k, why in blocked.items() if why == line]}
+             for line in lines]
+    return {"conditions": out, "fixed": [f for f in fixed if f["left_out"]]}
+
+
 # ── Doctor review ───────────────────────────────────────────────────────────
 
 def approve(db: Session, proposal: PlanProposal, doctor_id: str, instructions: str | None,
-            exercises: list[dict] | None, note: str | None) -> Plan:
+            exercises: list[dict] | None, note: str | None, crossed_out: list[dict] | None = None) -> Plan:
+    """`crossed_out`: the conditions crossed out when it was approved (fix 17 F), kept with the plan."""
     plan = Plan(patient_id=proposal.patient_id, doctor_id=doctor_id,
                 instructions=instructions or proposal.instructions,
                 exercises=proposal.exercises if exercises is None else exercises,
-                conditions=proposal.conditions, proposal_id=proposal.id)
+                conditions=proposal.conditions, crossed_out=crossed_out or [], proposal_id=proposal.id)
     db.add(plan)
     db.flush()
     proposal.status, proposal.approved_plan_id = "approved", plan.id

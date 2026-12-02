@@ -126,3 +126,6 @@ details summary { cursor: pointer; margin: 6px 0; }
               background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 8px; cursor: pointer; text-align: left; }
 .queue-item.on { border-color: var(--primary); background: #eaf2ff; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+/* Fix 17 F: the condition buttons above "+ Add an exercise" */
+.condition-buttons ul { margin: 4px 0 8px; padding-left: 18px; }
+.condition-buttons li { margin: 2px 0; }

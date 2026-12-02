@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from store.db import Base
@@ -247,6 +247,23 @@ class Case(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
 
 
+class CrossedCondition(Base):
+    """Fix 17 F (2026-12-01): a doctor crossed out a patient's condition (no
+    longer active: it stops counting when exercises are decided), or it was
+    uncrossed (by a doctor, or 'auto' when a visit after the cross-out records
+    it again). One row per action; the latest row per patient and code is the
+    current state. Created by hand in Supabase on 2026-12-01 (same columns)."""
+    __tablename__ = "crossed_conditions"
+    __table_args__ = (Index("ix_crossed_conditions_patient", "patient_id", "code", "created_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    patient_id: Mapped[str] = mapped_column(String(36))
+    code: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(16))  # crossed | uncrossed
+    by_doctor: Mapped[str] = mapped_column(String(36))  # doctor id, or 'auto'
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class Plan(Base):
     """A plan the patient follows. Every row was approved by a doctor."""
     __tablename__ = "plans"
@@ -256,6 +273,8 @@ class Plan(Base):
     instructions: Mapped[str] = mapped_column(Text)
     exercises: Mapped[list] = mapped_column(JSON, default=list)  # [{activity_type, name, unit, sets, amount, notes}]
     conditions: Mapped[list] = mapped_column(JSON, default=list)  # condition codes it was made for
+    # Fix 17 F: conditions crossed out when it was approved [{code, by, at}]
+    crossed_out: Mapped[list | None] = mapped_column(JSON, nullable=True)
     proposal_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
@@ -281,6 +300,7 @@ class PlanProposal(Base):
     reason: Mapped[str] = mapped_column(Text)  # why it was drafted, for the doctor
     # The full rule lines behind the reason (readings with dates, the doses line), folded on screen (fix 17 B)
     reason_details: Mapped[str] = mapped_column(Text, default="")
+    crossed_out: Mapped[list | None] = mapped_column(JSON, nullable=True)  # fix 17 F: crossed out when drafted
     conditions: Mapped[list] = mapped_column(JSON, default=list)
     patient_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     based_on_plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), nullable=True)

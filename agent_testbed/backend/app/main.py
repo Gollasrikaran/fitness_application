@@ -21,7 +21,8 @@ from app.config import settings
 from app.db import fetch_one, pool
 from app.source import USING_API, clinic
 from store import assessments as assessment_store
-from store import cases as case_store
+from store import cases as case_store
+from store import crossed as crossed_store
 from store import messages as message_store
 from store import plans as plan_store
 from store.db import session
@@ -193,25 +194,71 @@ def review_summary(doctor_id: str | None = None):
         return plan_store.review_summary(db, doctor_id)
 
 
+def _assessment_of(db, patient_id: str | None) -> Assessment | None:
+    """The assessment behind the patient's waiting draft, else their latest."""
+    if not patient_id:
+        return None
+    pending = plan_store.pending_proposal(db, patient_id)
+    a = db.get(Assessment, pending.assessment_id) if pending and pending.assessment_id else None
+    return a or assessment_store.latest(db, patient_id)
+
+
 def _readings_for(db, patient_id: str | None) -> dict:
     """The readings behind the patient's waiting draft (else their latest
     assessment), for the doctor's warnings."""
+    a = _assessment_of(db, patient_id)
+    return (a.readings or {}) if a else {}
+
+
+def _crossed_for(db, patient_id: str | None) -> dict[str, dict]:
+    """The patient's crossed-out conditions now (fix 17 F)."""
     if not patient_id:
         return {}
-    pending = plan_store.pending_proposal(db, patient_id)
-    a = db.get(Assessment, pending.assessment_id) if pending and pending.assessment_id else None
-    a = a or assessment_store.latest(db, patient_id)
-    return (a.readings or {}) if a else {}
+    return crossed_store.state(db, patient_id, assessment_store.assessment_dict(_assessment_of(db, patient_id)))
 
 
 @app.get("/exercises")
 def exercises(conditions: str = "", patient_id: str | None = None):
     """All exercises for the doctor's picker, with what the safety grid says
     for these conditions (comma-separated codes), and what the patient's
-    readings rule out."""
+    readings rule out. A crossed-out condition doesn't count (fix 17 F);
+    its missing-reading card still does."""
     codes = [c for c in conditions.split(",") if c.strip()]
     with session() as db:
-        return plan_store.exercise_catalog(db, codes, _readings_for(db, patient_id))
+        active = crossed_store.active(codes, _crossed_for(db, patient_id)) if codes else codes
+        return plan_store.exercise_catalog(db, active, _readings_for(db, patient_id), card_codes=codes)
+
+
+@app.get("/patients/{patient_id}/conditions")
+def condition_buttons(patient_id: str, conditions: str = ""):
+    """The doctor's condition buttons (fix 17 F): per condition, what the grid
+    leaves out, whether it can be crossed out and its state; and what the
+    readings leave out (can't be crossed out)."""
+    codes = [c for c in conditions.split(",") if c.strip()]
+    with session() as db:
+        a = assessment_store.assessment_dict(_assessment_of(db, patient_id))
+        names = {c["code"]: c["name"] for c in (a or {}).get("conditions") or [] if c.get("name")}
+        return plan_store.condition_buttons(db, codes, names, crossed_store.state(db, patient_id, a),
+                                            crossed_store.recently_back(db, patient_id, a), _readings_for(db, patient_id))
+
+
+class CrossIn(BaseModel):
+    doctor_id: str = Field(min_length=1)
+    code: str = Field(min_length=1, max_length=64)
+    crossed: bool  # true: cross out (no longer active); false: uncross
+
+
+@app.post("/patients/{patient_id}/crossed")
+def cross_condition(patient_id: str, body: CrossIn):
+    """Cross out or uncross one of the patient's conditions (fix 17 F). Saved
+    in the temp DB, one row per action; it lasts until uncrossed, by a
+    doctor or when a later visit records the condition again."""
+    with session() as db:
+        try:
+            crossed_store.set_crossed(db, patient_id, body.code, body.doctor_id, body.crossed)
+        except ValueError as exc:  # a "refer" condition: a doctor must write the plan
+            raise HTTPException(422, str(exc))
+        return {"crossed": crossed_store.snapshot(_crossed_for(db, patient_id))}
 
 
 class ExerciseIn(BaseModel):
@@ -232,8 +279,9 @@ class CheckIn(BaseModel):
 def check_plan(body: CheckIn):
     """Small warnings for a doctor's edit, per exercise. They never block."""
     with session() as db:
-        return {"warnings": plan_store.doctor_warnings(db, [e.model_dump() for e in body.exercises], body.conditions,
-                                                       _readings_for(db, body.patient_id))}
+        active = crossed_store.active(body.conditions, _crossed_for(db, body.patient_id)) if body.conditions else []
+        return {"warnings": plan_store.doctor_warnings(db, [e.model_dump() for e in body.exercises], active,
+                                                       _readings_for(db, body.patient_id), card_codes=body.conditions)}
 
 
 class ReviewIn(BaseModel):
@@ -265,7 +313,8 @@ def approve_proposal(proposal_id: str, body: ReviewIn):
                 exercises = plan_store.doctor_exercises(db, [e.model_dump() for e in body.exercises])
             except ValueError as exc:
                 raise HTTPException(422, str(exc))
-        plan = plan_store.approve(db, p, body.doctor_id, instructions, exercises, body.note)
+        plan = plan_store.approve(db, p, body.doctor_id, instructions, exercises, body.note,
+                                  crossed_store.snapshot(_crossed_for(db, p.patient_id)))
         return {"plan": plan_store.plan_dict(plan)}
 
 

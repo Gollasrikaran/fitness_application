@@ -127,6 +127,65 @@ function readingsText(readings) {
   return [...seen, none].filter(Boolean).join(" · ") + extra;
 }
 
+const short = (text, n) => (text.length > n ? `${text.slice(0, n - 1)}…` : text);
+const plainName = (name) => name.replace(/\s*\(.*?\)/g, "").trim() || name;
+const RECENT_DAYS = 90; // a cross-out of a condition recorded this recently shows a small warning (fix 17 F)
+
+// The latest date in a condition's evidence ("visit 2026-10-27, diagnosis: …").
+function lastRecorded(assessment, code) {
+  const c = (assessment?.conditions || []).find((x) => x.code === code);
+  const days = (c?.evidence || []).flatMap((line) => String(line).match(/\d{4}-\d{2}-\d{2}/g) || []);
+  return days.length ? days.sort().at(-1) : null;
+}
+
+// Fix 17 F (2026-12-01): one line per condition: what it leaves out, and a button to cross it
+// out when it is no longer active (its exercises come back into the list, unless another
+// condition still leaves them out) or to uncross it. Saved for the patient; it stays until
+// uncrossed, or until a later visit records the condition again. A "doctor must write"
+// condition is locked; what the readings leave out can't be crossed out (a new reading changes it).
+function ConditionButtons({ buttons, assessment, onToggle }) {
+  if (!buttons.conditions.length && !buttons.fixed.length) return null;
+  const today = new Date();
+  return (
+    <div className="small condition-buttons">
+      <strong>Conditions for choosing exercises</strong>
+      <ul>
+        {buttons.conditions.map((c) => {
+          const last = c.crossed ? lastRecorded(assessment, c.code) : null;
+          const daysAgo = last ? Math.round((today - new Date(last)) / 86400000) : null;
+          return (
+            <li key={c.code}>
+              {c.crossed ? <s>{plainName(c.name)}</s> : <strong>{plainName(c.name)}</strong>}
+              {" — "}
+              {c.crossed
+                ? `crossed out on ${c.crossed.at}: not used to choose exercises`
+                : c.left_out.length
+                  ? `left out: ${c.left_out.join(", ")}`
+                  : "nothing left out"}{" "}
+              {c.crossable ? (
+                <button className="link small" onClick={() => onToggle(c.code, !c.crossed)}>
+                  {c.crossed ? "Uncross" : "Cross out (no longer active)"}
+                </button>
+              ) : (
+                <span className="muted">(a doctor must decide: can't be crossed out)</span>
+              )}
+              {c.crossed && daysAgo !== null && daysAgo <= RECENT_DAYS && (
+                <div className="warning">⚠ Recorded {daysAgo} days ago ({last}).</div>
+              )}
+              {c.back && <div className="muted">{plainName(c.name)} {c.back}: crossed out no longer applies.</div>}
+            </li>
+          );
+        })}
+        {buttons.fixed.map((f, i) => (
+          <li key={`fixed-${i}`} className="muted">
+            {f.line} Left out: {f.left_out.join(", ")}. (A reading: can't be crossed out.)
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // The dose as one plain row (fix 17 D, 2026-12-01), numbers still editable:
 //   minutes / km (1 set only): [10] min a day · [5] days a week · up to 45 min
 //   count:                     [2] rounds of [5] · [3] days a week · up to 3 × 12
@@ -182,7 +241,7 @@ function Bullets({ text }) {
   );
 }
 
-function AssessmentView({ a }) {
+function AssessmentView({ a, crossed = {} }) {
   return (
     <div className="assessment">
       <div className="row-between">
@@ -211,7 +270,11 @@ function AssessmentView({ a }) {
         </summary>
         {a.conditions.map((c) => (
           <div key={c.code} className="row-item">
-            <strong>{c.name}</strong> <span className="muted">· {c.found_by}{c.complaint_only && " · from a complaint only"}</span>
+            {crossed[c.code] ? <s>{c.name}</s> : <strong>{c.name}</strong>}{" "}
+            <span className="muted">
+              · {c.found_by}{c.complaint_only && " · from a complaint only"}
+              {crossed[c.code] && ` · crossed out on ${crossed[c.code].at} (not used to choose exercises)`}
+            </span>
             {c.evidence.map((e, i) => (
               <div key={i} className="muted evidence">{e}</div>
             ))}
@@ -231,6 +294,9 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
   const [instructions, setInstructions] = useState(p.instructions);
   const [catalog, setCatalog] = useState([]);
   const [warnings, setWarnings] = useState({});
+  // Fix 17 F: the condition buttons; crossVersion refreshes the list and the warnings after a cross or uncross.
+  const [buttons, setButtons] = useState({ conditions: [], fixed: [] });
+  const [crossVersion, setCrossVersion] = useState(0);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
 
@@ -239,7 +305,10 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
     api("GET", `/exercises?${params}`)
       .then(setCatalog)
       .catch((e) => setError(e.message));
-  }, [p.conditions, patientId]);
+    api("GET", `/patients/${patientId}/conditions?${new URLSearchParams({ conditions: p.conditions.join(",") })}`)
+      .then(setButtons)
+      .catch((e) => setError(e.message));
+  }, [p.conditions, patientId, crossVersion]);
 
   // Small warnings from the safety grid and the patient's BP reading, refreshed as the doctor edits. They never block.
   useEffect(() => {
@@ -250,7 +319,17 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
         .catch(() => {});
     }, 300);
     return () => clearTimeout(t);
-  }, [exercises, p.conditions, patientId]);
+  }, [exercises, p.conditions, patientId, crossVersion]);
+
+  async function toggleCross(code, crossed) {
+    setError("");
+    try {
+      await api("POST", `/patients/${patientId}/crossed`, { doctor_id: doctor.id, code, crossed });
+      setCrossVersion((v) => v + 1);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
 
   const update = (i, field, value) => setExercises((xs) => xs.map((x, j) => (j === i ? { ...x, [field]: value } : x)));
   const remove = (i) => setExercises((xs) => xs.filter((_, j) => j !== i));
@@ -273,6 +352,9 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
   }
 
   const unused = catalog.filter((c) => !exercises.some((e) => e.activity_type === c.activity_type));
+  // Fix 17 F: the exercises the patient can do first ("modify" with its change); the rest folded, a warning if added.
+  const allowedToAdd = unused.filter((c) => c.verdict === "safe" || c.verdict === "modify");
+  const otherToAdd = unused.filter((c) => c.verdict !== "safe" && c.verdict !== "modify");
   const verdictOf = (kind) => catalog.find((c) => c.activity_type === kind);
   return (
     <div className={`card notice ${p.source === "doctor" ? "priority" : "routine"}`}>
@@ -283,7 +365,10 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
           <span className="badge">{KIND[p.kind] || p.kind}</span>
         </span>
       </div>
-      {assessment && <AssessmentView a={assessment} />}
+      {assessment && (
+        <AssessmentView a={assessment}
+                        crossed={Object.fromEntries(buttons.conditions.filter((c) => c.crossed).map((c) => [c.code, c.crossed]))} />
+      )}
       {p.ask_first?.length > 0 && (
         // Fix 11 (2026-11-20): the same questions for every patient of a kind, a reminder (nothing to tick).
         <div className="small">
@@ -348,14 +433,24 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
         ))}
         {exercises.length === 0 && <div className="small muted">No exercises yet.</div>}
         {/* Fix 17 (2026-12-01): the weekly walking line is gone; "Dose" in "Why this draft" says it. */}
+        <ConditionButtons buttons={buttons} assessment={assessment} onToggle={toggleCross} />
         <select className="small" value="" onChange={(ev) => add(ev.target.value)} disabled={!unused.length}>
           <option value="">+ Add an exercise…</option>
-          {unused.map((c) => (
+          {allowedToAdd.map((c) => (
             <option key={c.activity_type} value={c.activity_type}>
               {c.name}
-              {c.verdict === "safe" ? "" : ` (${c.verdict})`}
+              {c.verdict === "modify" && c.notes ? ` (${short(c.notes, 50)})` : ""}
             </option>
           ))}
+          {otherToAdd.length > 0 && (
+            <optgroup label="Other exercises (a warning if added)">
+              {otherToAdd.map((c) => (
+                <option key={c.activity_type} value={c.activity_type}>
+                  {c.name} ({c.verdict})
+                </option>
+              ))}
+            </optgroup>
+          )}
         </select>
       </div>
 

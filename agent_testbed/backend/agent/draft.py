@@ -35,6 +35,7 @@ from agent.llm import ask_structured
 from agent.prompts import DRAFT
 from app.source import clinic
 from store import cards as condition_cards
+from store import crossed as crossed_store
 from store import plans as plan_store
 from store.db import session
 from store.models import AskQuestion, Condition, Exercise, PlanProposal
@@ -116,9 +117,11 @@ def patient_for_ai(assessment: dict, patient: dict) -> dict:
     the AI justified a balance exercise with cetirizine's drowsiness). The
     exercise screening's note is left out too: it is shown to the doctor
     once, and the AI kept repeating it in its reason (fix 15, B3)."""
-    shared = {k: v for k, v in patient.items() if k != "eligibility_note"}
+    shared = {k: v for k, v in patient.items() if k not in ("eligibility_note", "crossed")}
+    crossed = patient.get("crossed") or {}  # fix 17 F: no longer active, a doctor crossed them out
     return {**shared, "problem": assessment["problem"], "body_area": assessment["body_area"],
-            "conditions": [{"code": c["code"], "name": c["name"]} for c in assessment["conditions"]],
+            "conditions": [{"code": c["code"], "name": c["name"], **({"crossed_out": True} if c["code"] in crossed else {})}
+                           for c in assessment["conditions"]],
             "concerns": [c for c in assessment["concerns"] if not c.lower().startswith("medicine:")]}
 
 
@@ -275,10 +278,15 @@ def provisional_line(record: dict | None, today: date, days: int) -> str | None:
 
 def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
                 ask_ai: Callable[[dict, dict, list[dict]], AIDraft] = _ask_ai,
-                today: date | None = None) -> PlanProposal:
+                today: date | None = None, crossed: dict[str, dict] | None = None) -> PlanProposal:
     """Save and return the draft for one assessment. `patient` is
-    {age, sex, bmi, record, ...}."""
+    {age, sex, bmi, record, ...}. `crossed`: conditions a doctor crossed out
+    (store.crossed.state, fix 17 F): they don't count for choosing the
+    exercises (their missing-reading cards still do); everything else (the
+    ask list, the advice, "This draft is for") still has them."""
     codes = assessment["codes"]
+    crossed = crossed or {}
+    ex_codes = crossed_store.active(codes, crossed)  # the conditions that decide the exercises
     # The names as the rules decided them ("Diabetes, control not known …", "BP above target …"),
     # not the conditions' plain names ("Sugar under control"): fix 16 follow-up 11, 2026-11-30.
     decided = {c["code"]: c["name"] for c in assessment.get("conditions") or [] if c.get("name")}
@@ -295,7 +303,7 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         proposal = PlanProposal(
             patient_id=patient_id, assessment_id=assessment["id"], kind="update" if current else "starter",
             source=source, instructions=instructions, exercises=exercises, reason=reason, conditions=codes,
-            reason_details=details,
+            reason_details=details, crossed_out=crossed_store.snapshot(crossed),
             # The provisional line stays in the reason only (fix 17 A): it is not a question.
             ask_first=rules_asks(db, items, exercises) if asks is None else asks,
             changes=plan_store.exercise_changes(current.exercises, exercises) if current and exercises else [],
@@ -317,8 +325,8 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     if assessment["severity"] == "severe":
         return doctor(assessment["severe_reasons"])
     readings = assessment.get("readings") or {}
-    allowed, profile_rules, left_out = plan_store.candidates_detail(db, codes, patient.get("age"), patient.get("bmi"),
-                                                                    readings)
+    allowed, profile_rules, left_out = plan_store.candidates_detail(db, ex_codes, patient.get("age"), patient.get("bmi"),
+                                                                    readings, card_codes=codes)
     if not allowed:
         return doctor([f"No exercise is allowed for this patient: {label}", *profile_rules])
     known = _numbers(" ".join(str(patient.get(k) or "") for k in ("age", "bmi")))  # the AI may quote these
@@ -331,14 +339,14 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         return why_this_draft(codes, names, left_out, profile_rules, concerns, answer, known, exercises,
                               plan_store.review_days(db),
                               [*warnings, *([provisional_short(provisional)] if provisional else []), *first],
-                              patient.get("eligibility_note"))
+                              patient.get("eligibility_note"), crossed)
 
     try:
         # No condition advice for the AI: the code adds it (patient_instructions()).
-        answer = ask_ai(assessment, patient, allowed,
+        answer = ask_ai(assessment, {**patient, "crossed": crossed}, allowed,
                         {**questions_for_ai(items), "left_out": [g["line"] for g in left_out]})
-        exercises, problems = _from_ai(answer, allowed, known, codes, plan_store.condition_labels(db, codes))
-        problems += plan_store.violations(db, exercises, codes, readings) if not problems else []
+        exercises, problems = _from_ai(answer, allowed, known, ex_codes, plan_store.condition_labels(db, ex_codes))
+        problems += plan_store.violations(db, exercises, ex_codes, readings, codes) if not problems else []
     except Exception as exc:  # the rules draft the plan instead
         log.error("Draft AI call failed for patient %s: %s", patient_id, exc)
         answer, problems = None, [f"the AI was unavailable ({type(exc).__name__})"]
@@ -348,9 +356,10 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
                     details="\n".join([*grid_lines(left_out, profile_rules), *profile_rules, DOSES_LINE]))
 
     log.warning("AI draft not used for patient %s: %s", patient_id, "; ".join(problems))
-    exercises, profile_rules = plan_store.starter_exercises(db, codes, patient.get("age"), patient.get("bmi"), readings=readings)
+    exercises, profile_rules = plan_store.starter_exercises(db, ex_codes, patient.get("age"), patient.get("bmi"),
+                                                            readings=readings, card_codes=codes)
     exercises = _rules_whys(exercises, allowed)
-    broken = plan_store.violations(db, exercises, codes, readings)
+    broken = plan_store.violations(db, exercises, ex_codes, readings, codes)
     if broken or not exercises:  # can't happen with a consistent grid; never save a broken draft
         log.error("Rule draft broke the rules for patient %s: %s", patient_id, "; ".join(broken))
         return doctor([f"The rules could not build a safe draft: {'; '.join(broken) or 'no exercises'}"])
@@ -388,13 +397,16 @@ def provisional_short(line: str) -> str:
 
 def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict], profile_rules: list[str],
                    concerns: list[str], answer: AIDraft | None, known: set[str], exercises: list[dict],
-                   review_days: int, first: list[str], note: str | None) -> str:
+                   review_days: int, first: list[str], note: str | None,
+                   crossed: dict[str, dict] | None = None) -> str:
     """The summary: `first` lines (provisional, AI not used), the conditions,
     a point per condition, what no point names of the leave-outs, the
     concerns, the dose, and the screening note last. The AI's points:
     only for the patient's conditions, one each, every number from the facts
     (names, leave-out lines, age, BMI); its concern line: every number from
-    the concerns. A check that fails drops the AI's line; code's line stands."""
+    the concerns. A check that fails drops the AI's line; code's line stands.
+    A crossed-out condition (fix 17 F) gets one line instead of a point."""
+    crossed = crossed or {}
     real = [c for c in codes if c != "none"]
     lines = list(first)
     lines.append(f"This draft is for: {', '.join(names.get(c, c) for c in real)}." if real
@@ -403,11 +415,14 @@ def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict]
     points: dict[str, str] = {}
     for p in (answer.points if answer else []):
         code, text = p.condition.strip(), " ".join(p.text.split())
-        if code in real and code not in points and text and len(text) <= POINT_CHARS and _numbers(text) <= facts:
+        if (code in real and code not in crossed and code not in points and text and len(text) <= POINT_CHARS
+                and _numbers(text) <= facts):
             points[code] = text
         elif text:
             log.warning("Why-this-draft point dropped (%s): %r", code, text)
     lines += [f"- {short_name(names.get(c, c))}: {points[c]}" for c in real if c in points]
+    lines += [f"- {short_name(names.get(c, c))}: crossed out by {x.get('by_name') or 'a doctor'} on {x['at']}; "
+              "not used to choose exercises." for c, x in crossed.items() if c in real]
     said = " ".join(points.values()).lower()
     if points:  # what no point names, in short: the full lines are in the details (6959e408: the BP reading again)
         unnamed = list(dict.fromkeys(n for g in left_out for n in g["names"] if n.lower() not in said))
@@ -642,5 +657,19 @@ def generate_plan(patient_id: str, doctor_id: str, reading_days: int = plan_stor
         raise ValueError("Patient not found")
     assessment = run_assessment(patient_id, doctor_id, context=context, reading_days=reading_days)
     with session() as db:
-        draft = build_draft(db, patient_id, assessment, patient_profile(context))
+        crossed_store.auto_uncross(db, patient_id, assessment)  # recorded again after it was crossed out (fix 17 F)
+        crossed = with_doctor_names(crossed_store.state(db, patient_id, assessment))
+        draft = build_draft(db, patient_id, assessment, patient_profile(context), crossed=crossed)
         return {"assessment": assessment, "draft": plan_store.proposal_dict(draft, full=True)}
+
+
+def with_doctor_names(crossed: dict[str, dict]) -> dict[str, dict]:
+    """Each crossed-out condition with the name of the doctor who crossed it out ("Dr X"), for the draft."""
+    out = {}
+    for code, x in crossed.items():
+        try:
+            name = clinic.doctor_name(x["by"])
+        except Exception:  # the patient service may be down: the line just says "a doctor"
+            name = None
+        out[code] = {**x, "by_name": f"Dr. {name}" if name else None}
+    return out
