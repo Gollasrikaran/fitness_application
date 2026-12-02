@@ -11,12 +11,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agent.conditions import Reference, RuleResult, load_reference, rule_findings
+from agent.draft import with_doctor_names
 from agent.llm import ask
 from agent.prompts import DOCTOR_CHAT, record_block
 from agent.routing import finalize
 from app.source import clinic
 from store import assessments as assessment_store
 from store import cases as case_store
+from store import crossed as crossed_store
 from store import plans as plan_store
 from store.db import session
 from store.models import Exercise
@@ -42,10 +44,16 @@ def load_context(state: dict) -> dict:
         ref = load_reference(db)
         context["assessment"] = assessment_store.assessment_dict(assessment_store.latest(db, pid))
         context["doctor_plan"] = plan_store.plan_dict(plan_store.latest_plan(db, pid))
-        context["pending_plan"] = plan_store.proposal_dict(plan_store.pending_proposal(db, pid))
+        # The whole draft (exercises, "Why this draft", the ask list), so the chat can explain it
+        # (2026-12-02); before, only its id and status.
+        context["pending_plan"] = plan_store.proposal_dict(plan_store.pending_proposal(db, pid), full=True)
         context["open_case"] = case_store.case_dict(case_store.open_case(db, pid))
+        # Conditions a doctor crossed out (fix 17 F): the chat's exercises leave them out, like the
+        # draft screen (2026-12-02). Read only: no auto-uncross row is written from the chat.
+        crossed = crossed_store.state(db, pid, context["assessment"])
         codes, context["chat_conditions"], context["chat_exercises"] = programme(
-            db, context, ref, rule_findings(context, ref, today), context["assessment"], today)
+            db, context, ref, rule_findings(context, ref, today), context["assessment"], today,
+            with_doctor_names(crossed) if crossed else {})
     return {"context": context, "conditions": codes}
 
 
@@ -55,12 +63,16 @@ _TYPE_NAMES = {"aerobic": "Walking-type", "strength": "Strength", "balance": "Ba
 
 
 def programme(db: Session, context: dict, ref: Reference, rules: RuleResult, assessment: dict | None,
-              today: date) -> tuple[list[str], str, str]:
+              today: date, crossed: dict[str, dict] | None = None) -> tuple[list[str], str, str]:
     """What the chat knows about the patient's exercise safety (no AI):
     (condition codes, CONDITIONS text, EXERCISES text). The conditions as
     decided (e.g. "BP under control", not the raw bp_any) by the latest
     assessment, else by the rules alone; and the exercises of our programme
-    the safety rules allow for them, as a draft would get them."""
+    the safety rules allow for them, as a draft would get them. `crossed`:
+    conditions a doctor crossed out (store.crossed.state): still listed,
+    marked as no longer active, and not used to choose the exercises (their
+    missing-reading cards still apply), as in build_draft()."""
+    crossed = crossed or {}
     if assessment:
         decided, readings = assessment, assessment.get("readings") or {}
         source = f"the latest assessment ({assessment['assessed_on'][:10]}, rules and AI)"
@@ -77,8 +89,8 @@ def programme(db: Session, context: dict, ref: Reference, rules: RuleResult, ass
     codes, reasons = decided["codes"], decided["severe_reasons"]
 
     lines = [f"Decided by {source}:"]
-    lines += [f"- {c['name']} ({c['code']}): " + "; ".join(c["evidence"][:3]) for c in decided["conditions"]] \
-        or ["- none of our conditions found"]
+    lines += [f"- {c['name']} ({c['code']}): " + "; ".join(c["evidence"][:3]) + _crossed_note(crossed.get(c["code"]))
+              for c in decided["conditions"]] or ["- none of our conditions found"]
     if reasons:
         lines.append("A doctor must write this patient's plan: " + "; ".join(reasons))
     if decided.get("concerns"):
@@ -86,7 +98,8 @@ def programme(db: Session, context: dict, ref: Reference, rules: RuleResult, ass
 
     patient = context.get("patient") or {}
     allowed, left_out = ([], []) if reasons else plan_store.candidates(
-        db, codes, patient.get("age"), (context.get("body") or {}).get("bmi"), readings)
+        db, crossed_store.active(codes, crossed), patient.get("age"), (context.get("body") or {}).get("bmi"),
+        readings, card_codes=codes)
     if reasons:
         exercises = ["None: a doctor writes this patient's plan (see CONDITIONS)."]
     elif not allowed:
@@ -100,6 +113,14 @@ def programme(db: Session, context: dict, ref: Reference, rules: RuleResult, ass
         exercises = [f"- {name}: " + "; ".join(groups[kind]) for kind, name in _TYPE_NAMES.items() if groups[kind]]
         exercises += [f"Left out by the rules: {line}" for line in left_out]
     return codes, "\n".join(lines), "\n".join(exercises)
+
+
+def _crossed_note(x: dict | None) -> str:
+    """" [CROSSED OUT by Dr X on 2026-12-02: no longer active, not used to choose exercises]", or ""."""
+    if not x:
+        return ""
+    return (f" [CROSSED OUT by {x.get('by_name') or 'a doctor'} on {x['at']}: no longer active, "
+            "not used to choose exercises]")
 
 
 # ── chat (AI): a doctor asking about one of their patients ───────

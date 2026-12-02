@@ -81,6 +81,56 @@ def test_the_plan_status_only_when_asked():
     assert "Write plain text" in DOCTOR_CHAT
 
 
+# ── Crossed-out conditions and the whole draft (2026-12-02) ─────────────────
+# The chat's exercises follow the doctor's cross-outs (fix 17 F) like the draft
+# screen, and it reads the whole waiting draft so it can explain it.
+
+FLOOR = ("Dead Bug", "Glute Bridge", "Seated Hamstring Stretch", "Side-Lying Thigh Stretch")
+CROSSED = {"skin_fungal": {"by": "d1", "at": "2026-12-02", "note": None, "by_name": "Dr. X"}}
+
+
+def tinea(bmi):
+    """069d26fe-like (BMI about 20) or 6959e408-like (BMI 31.2): tinea, age 57."""
+    assessment = {"codes": ["skin_fungal"], "severity": "moderate", "severe_reasons": [], "concerns": [],
+                  "conditions": [{"code": "skin_fungal", "name": "Fungal skin infection (tinea)",
+                                  "evidence": ["visit 2026-10-19, diagnosis: \"Tinea\""]}],
+                  "readings": {}, "assessed_on": "2026-11-20T10:00"}
+    return context(bmi=bmi), assessment
+
+
+def allowed_part(exercises):
+    return exercises.split("Left out by the rules")[0]
+
+
+def test_tinea_leaves_the_floor_exercises_out_of_the_chat(db, ref):
+    ctx, assessment = tinea(20)
+    _, conditions, exercises = run(db, ref, ctx, assessment)
+    assert not any(name in allowed_part(exercises) for name in FLOOR)
+    assert "CROSSED OUT" not in conditions
+
+
+def test_crossed_out_tinea_brings_the_floor_exercises_back(db, ref):
+    ctx, assessment = tinea(20)
+    codes, conditions, exercises = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY,
+                                             CROSSED)
+    assert codes == ["skin_fungal"]  # still the patient's condition
+    assert "Fungal skin infection (tinea) (skin_fungal)" in conditions
+    assert "[CROSSED OUT by Dr. X on 2026-12-02: no longer active, not used to choose exercises]" in conditions
+    assert all(name in allowed_part(exercises) for name in FLOOR)
+
+
+def test_crossed_out_tinea_with_bmi_30_keeps_the_floor_exercises_out(db, ref):
+    ctx, assessment = tinea(31.2)
+    _, _, exercises = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY, CROSSED)
+    assert not any(name in allowed_part(exercises) for name in FLOOR)
+    assert "on the floor" in exercises  # the BMI rule still leaves them out
+
+
+def test_the_prompt_explains_crossed_out_and_the_draft():
+    assert "CROSSED OUT is no longer active" in DOCTOR_CHAT
+    assert "ask_first" in DOCTOR_CHAT and "reason_details" in DOCTOR_CHAT
+
+
 # ── "Provisional diagnosis" is not a finding (fix 07, 2026-11-20) ───────────
 
 import pytest as _pytest
