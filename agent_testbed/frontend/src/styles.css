@@ -55,6 +55,7 @@ button.link { background: none; border: 0; color: var(--primary); cursor: pointe
 .msg .content { white-space: pre-wrap; }
 .msg.user { align-self: flex-end; background: #eaf2ff; }
 .msg.assistant { align-self: flex-start; background: #f1f3f5; }
+.msg .looked-up { margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 .msg.doctor { align-self: flex-start; background: #e9f7ef; border: 1px solid #b7e1c4; }
 .composer { display: flex; gap: 8px; margin-top: 8px; }
 .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; margin-bottom: 4px; background: #e7ebef; }

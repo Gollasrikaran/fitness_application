@@ -238,7 +238,8 @@ function Chat({ patientId, doctor, onReply }) {
   useEffect(() => {
     const query = new URLSearchParams({ patient_id: patientId, doctor_id: doctor.id });
     api("GET", `/chat/history?${query}`)
-      .then((saved) => setMessages(saved.map((m) => ({ role: m.role, content: m.content }))))
+      .then((saved) => setMessages(saved.map((m) => ({ role: m.role, content: m.content,
+                                                       lookedUp: m.meta?.looked_up || [] }))))
       .catch(() => {});
   }, [patientId, doctor.id]);
 
@@ -255,7 +256,7 @@ function Chat({ patientId, doctor, onReply }) {
     setMessages((m) => [...m, { role: "user", content: message }]);
     try {
       const out = await api("POST", "/chat", { patient_id: patientId, doctor_id: doctor.id, message });
-      setMessages((m) => [...m, { role: "assistant", content: out.reply }]);
+      setMessages((m) => [...m, { role: "assistant", content: out.reply, lookedUp: out.looked_up || [] }]);
       onReply();
     } catch (err) {
       setMessages((m) => [...m, { role: "error", content: err.message }]);
@@ -276,6 +277,9 @@ function Chat({ patientId, doctor, onReply }) {
         {messages.map((m, i) => (
           <div key={i} className={`msg ${m.role}`}>
             <div className="content">{m.content}</div>
+            {/* What the agent checked for this answer (fix 18), built by the backend from its
+                real tool calls, never from the AI's text. None: no line. */}
+            {m.lookedUp?.length > 0 && <div className="looked-up">Looked up: {m.lookedUp.join(" · ")}</div>}
           </div>
         ))}
         {busy && <div className="msg assistant muted">Thinking…</div>}

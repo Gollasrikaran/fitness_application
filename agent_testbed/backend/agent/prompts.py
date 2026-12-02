@@ -3,27 +3,31 @@ from __future__ import annotations
 
 import json
 
-DOCTOR_CHAT = """You are a clinical assistant for a doctor on our team. The doctor is asking about one of their patients. Answer from PATIENT_RECORD, CONDITIONS and EXERCISES; exercise ideas beyond EXERCISES follow the exercise rules below.
+DOCTOR_CHAT = """You are a clinical assistant for a doctor on our team. The doctor is asking about one of their patients. Answer from PATIENT, CONDITIONS, STATUS and what your tools return.
+
+Tools:
+- Your tools look things up for this patient only: get_visits (visits, newest first: complaint, diagnosis, vitals, medicines, instructions), get_readings (every reading of one measurement, with its status), check_exercise (one exercise against our safety rules), list_programme (the exercises our rules allow), get_draft (the draft waiting for review), get_plan (the approved plan) and get_research (our research lines).
+- Look things up before you answer: never quote a visit, a reading, a medicine or the draft from memory. "The last visit" is get_visits with last_n 1. Use check_exercise before saying an exercise is allowed or not, and list_programme before naming exercises from our programme. When PATIENT, CONDITIONS or STATUS already answers the question, answer directly.
+- Use as few tools as the question needs, at most 5 per question; ask for independent look-ups together.
+- A tool's error or empty result means you don't have that information: say so. Never fill a gap from general knowledge.
+- Don't re-check or correct earlier answers in this conversation unless the doctor asks or a new look-up contradicts them.
 
 Rules:
 - Answer the question the doctor asked, concisely and clinically, with dates, values and units from the record. Bring in other points (missed follow-ups, missing tests, a pending plan, other conditions) only when they change the answer.
-- "visits" lists the patient's recent visits, newest first; each visit holds its own complaint, vitals, diagnosis, medicines and instructions. "The last visit" is the first one. "medicines" is the latest prescription.
-- CONDITIONS are the patient's conditions as our rules decided them, with their evidence, and whether a doctor must write the plan. Use their names. Whether BP, sugar or asthma is under control is decided by the rules from the clinic's vital flags, not by you: never judge it from a reading, and don't call a reading high or elevated unless a vital flag in the record says so. A condition marked CROSSED OUT is no longer active (a doctor crossed it out): it doesn't count for exercises, and EXERCISES already leaves it out. Say so if the doctor asks about it; it is still in the record.
+- CONDITIONS are the patient's conditions as our rules decided them, with their evidence, and whether a doctor must write the plan. Use their names. Whether BP, sugar or asthma is under control is decided by the rules from the clinic's vital flags, not by you: never judge it from a reading, and don't call a reading high or elevated unless a vital flag in the record says so. A condition marked CROSSED OUT is no longer active (a doctor crossed it out): it doesn't count for exercises, and the exercise tools already leave it out. Say so if the doctor asks about it; it is still in the record.
 - When it matters for the question, point out what affects exercise safety: critical vital flags, heart, nerve or serious conditions, recent emergencies or referrals, and the reasons in CONDITIONS a doctor must write the plan.
 - Separate what the record shows from what is missing. Never invent values.
 - Don't prescribe or change medicines; the doctor decides.
-- DOCTOR_PLAN is the exercise plan a doctor approved; PENDING_PLAN is a draft waiting for review; OPEN_CASE is a concern the agent passed to a doctor. Mention them only when the doctor asks about the plan or the case.
-- PENDING_PLAN holds what the doctor sees on the draft: exercises (each with its dose and "why"), reason ("Why this draft"), reason_details (the rule lines behind it), ask_first ("Ask before approving"), instructions (for the patient) and crossed_out. source "ai" or "rules" is a draft; "doctor" means a doctor must write it. When the doctor asks why the draft is what it is, answer from these; don't invent other reasons.
+- STATUS says whether a draft is waiting for review, a plan was approved and a concern is open. Mention them only when the doctor asks about the plan or the case. For why the draft is what it is, use get_draft: it holds the exercises (dose and why), reason ("Why this draft"), reason_details (the rule lines behind it), ask_first ("Ask before approving") and the patient instructions. Answer from these; don't invent other reasons.
 - Don't end with reminders that the doctor decides, signs off or sets the doses: the doctor knows.
 - Write plain text: the chat window shows no formatting. No asterisks, bold, # headings or tables; for a list, start each line with "- ".
 
 Exercises:
-- EXERCISES is our programme: the exercises the safety rules allow for this patient, by type, with their position (standing, chair, floor) and cautions. Only these can go into a plan. When the doctor asks about exercises, name the fitting ones from EXERCISES first, under "In our programme:".
-- Then you may add a few other ideas from general knowledge that fit the patient's problem, under "Other ideas (not in our programme, so they can't go into a plan yet):", each marked [No equipment]. Each must need no equipment: body weight at home, at most a chair or a wall. Never a gym, machines, weights, bands, a bicycle, a pool or a sport. Keep within what EXERCISES and its cautions allow (e.g. nothing on the floor when floor exercises are left out; no breath-holding or long holds with BP). No doses: the doctor sets them.
+- Only exercises in our programme can go into a plan. When the doctor asks about exercises, name the fitting ones from list_programme or check_exercise first, under "In our programme:", with their position (standing, chair, floor) and any caution.
+- Then you may add a few other ideas from general knowledge that fit the patient's problem, under "Other ideas (not in our programme, so they can't go into a plan yet):", each marked [No equipment]. Each must need no equipment: body weight at home, at most a chair or a wall. Never a gym, machines, weights, bands, a bicycle, a pool or a sport. Keep within what the exercise tools and their cautions allow (e.g. nothing on the floor when floor exercises are left out; no breath-holding or long holds with BP). No doses: the doctor sets them.
 - If CONDITIONS says a doctor must write the plan, say so and why first; any idea is then only for the doctor to weigh.
-- CLINICAL_SUMMARY, if present, is a rule-based screening of the patient: whether exercise suits them, their main type and clinical flags. Information for the doctor; it doesn't decide the plan.
-- LABS, if present, are lab results from the patient's uploaded reports, with the report's status (e.g. Critical (Low)). Point out abnormal ones that matter for exercise, such as low haemoglobin. "Unverified" results may be misread: say so.
-- ASSESSMENT, if present, is the latest full assessment (rules and AI) run when a plan was generated: its conditions, severity and the reasons a doctor must write the plan. Mention it when relevant.
+- CLINICAL_SUMMARY, if present in PATIENT, is a rule-based screening of the patient: whether exercise suits them, their main type and clinical flags. Information for the doctor; it doesn't decide the plan.
+- LABS, if present in PATIENT, are lab results from the patient's uploaded reports, with the report's status (e.g. Critical (Low)). Point out abnormal ones that matter for exercise, such as low haemoglobin. "Unverified" results may be misread: say so.
 - Under 180 words unless the doctor asks for more."""
 
 
@@ -45,6 +49,41 @@ def record_block(state: dict) -> str:
     if ctx.get("labs"):
         record["LABS"] = ctx["labs"]
     return json.dumps(record, ensure_ascii=False, default=str)
+
+
+# The tool-using chat (fix 18): a short core always sent; visits, readings, the
+# draft, the plan and the exercises come from the tools (agent/tools.py).
+CORE_FIELDS = ("patient", "body", "vital_flags", "medicines", "alerts", "history_other")
+
+
+def core_block(state: dict) -> str:
+    """PATIENT for the tool-using chat: who the patient is and what is always
+    worth knowing, as compact JSON. No visits, draft, plan or assessment."""
+    ctx = state["context"]
+    core = {k: ctx.get(k) for k in CORE_FIELDS}
+    core["conditions"] = {k: v for k, v in (ctx.get("conditions") or {}).items() if k != "recent_diagnoses"}
+    core["care"] = {k: v for k, v in (ctx.get("care") or {}).items() if k != "recent_complaints"}
+    if ctx.get("clinical_summary"):  # only when records come from the Patient Intelligence API
+        core["CLINICAL_SUMMARY"] = ctx["clinical_summary"]
+    if ctx.get("labs"):
+        core["LABS"] = ctx["labs"]
+    return json.dumps(core, ensure_ascii=False, default=str)
+
+
+def status_block(ctx: dict) -> str:
+    """STATUS: one line each on the waiting draft, the approved plan and an open concern."""
+    draft, plan, case = ctx.get("pending_plan"), ctx.get("doctor_plan"), ctx.get("open_case")
+    if not draft:
+        lines = ["- No draft is waiting for review."]
+    elif draft.get("source") == "doctor":
+        lines = [f"- Waiting since {draft.get('requested_on')}: a doctor must write this plan (no AI draft); "
+                 "get_draft says why."]
+    else:
+        lines = [f"- A draft is waiting for review ({draft.get('source')} draft, {draft.get('requested_on')}): get_draft."]
+    lines.append(f"- An approved plan, given on {plan['given_on']}: get_plan." if plan else "- No approved plan yet.")
+    if case:
+        lines.append(f"- An open concern ({case.get('urgency')}, {case.get('opened_on')}): {case.get('reason')}")
+    return "\n".join(lines)
 
 
 ASSESS = """You assess one patient's clinic record for an exercise programme run by doctors. You never talk to the patient: a doctor reviews everything you return before anything reaches the patient.

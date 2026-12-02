@@ -31,7 +31,7 @@ def context(complaint=None, bmi=31.2, age=57):
 
 
 def run(db, ref, ctx, assessment=None):
-    return programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY)
+    return programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY)[:3]
 
 
 def test_bp_is_given_as_decided_not_as_the_raw_marker(db, ref):
@@ -112,7 +112,7 @@ def test_tinea_leaves_the_floor_exercises_out_of_the_chat(db, ref):
 def test_crossed_out_tinea_brings_the_floor_exercises_back(db, ref):
     ctx, assessment = tinea(20)
     codes, conditions, exercises = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY,
-                                             CROSSED)
+                                             CROSSED)[:3]
     assert codes == ["skin_fungal"]  # still the patient's condition
     assert "Fungal skin infection (tinea) (skin_fungal)" in conditions
     assert "[CROSSED OUT by Dr. X on 2026-12-02: no longer active, not used to choose exercises]" in conditions
@@ -121,9 +121,22 @@ def test_crossed_out_tinea_brings_the_floor_exercises_back(db, ref):
 
 def test_crossed_out_tinea_with_bmi_30_keeps_the_floor_exercises_out(db, ref):
     ctx, assessment = tinea(31.2)
-    _, _, exercises = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY, CROSSED)
+    _, _, exercises = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY, CROSSED)[:3]
     assert not any(name in allowed_part(exercises) for name in FLOOR)
     assert "on the floor" in exercises  # the BMI rule still leaves them out
+
+
+def test_the_facts_for_the_tools(db, ref):
+    ctx, assessment = tinea(20)
+    *_, facts = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), assessment, TODAY, CROSSED)
+    assert facts["codes"] == ["skin_fungal"] and facts["crossed"] == CROSSED
+    assert facts["age"] == 57 and facts["bmi"] == 20 and facts["doctor_writes"] == []
+
+
+def test_the_facts_say_a_doctor_writes_the_plan(db, ref):
+    ctx = context(complaint="Chest pain since 2 days")
+    *_, facts = programme(db, ctx, ref, rule_findings(ctx, ref, TODAY), None, TODAY)
+    assert facts["doctor_writes"] and "bmi" in facts["readings"]
 
 
 def test_the_prompt_explains_crossed_out_and_the_draft():

@@ -74,6 +74,18 @@ def ask(system: str, messages: list[dict]) -> str:
     _check(reply)
     return reply.text.strip()
 
+def ask_with_tools(system: str, messages: list, tools: list, answer_now: bool = False):
+    """One step of the tool-using doctor chat (fix 18): an AIMessage that either
+    asks for tools (its tool_calls) or answers. `messages` may hold LangChain
+    messages (this turn's tool calls and results). answer_now: tools are still
+    described (the history holds tool calls), but the model may not call one."""
+    choice = None
+    if answer_now:  # Anthropic takes {"type": "none"}; a bare "none" would mean a tool called "none"
+        choice = {"type": "none"} if PROVIDER == "anthropic" else "none"
+    reply = _model().bind_tools(tools, tool_choice=choice).invoke([{"role": "system", "content": system}, *messages])
+    _check(reply)
+    return reply
+
 
 def ask_structured(system: str, user: str, schema: type[T]) -> T:
     """An answer in the shape of `schema` (a Pydantic model), using the
