@@ -144,7 +144,7 @@ def proposal_dict(p: PlanProposal | None, full: bool = False) -> dict | None:
                 "minutes_per_week": minutes_per_week(p.exercises),
                 "ask_first": p.ask_first or [],
                 "reason": p.reason, "reason_details": p.reason_details or "", "conditions": p.conditions,
-                "crossed_out": p.crossed_out or [], "patient_note": p.patient_note,
+                "crossed_out": p.crossed_out or [], "main_condition": p.main_condition, "patient_note": p.patient_note,
                 "review_note": p.review_note}
     return out
 
@@ -330,11 +330,12 @@ def days_text(days: int | None) -> str:
 
 
 def starter_exercises(db: Session, codes: list[str], age: int | None, bmi: float | None,
-                      readings: dict | None = None, card_codes: list[str] | None = None) -> tuple[list[dict], list[str]]:
+                      readings: dict | None = None, card_codes: list[str] | None = None,
+                      shape: dict | None = None) -> tuple[list[dict], list[str]]:
     """The rule-built plan (no AI): the balanced plan of plan_slots(), each
     slot's best fit; and a line per provisional profile rule that changed it."""
     allowed, rules = candidates(db, codes, age, bmi, readings, card_codes)
-    return [plan_entry(e) for e in balanced_plan(allowed)], rules
+    return [plan_entry(e) for e in balanced_plan(allowed, shape=shape)], rules
 
 
 # ── A balanced plan (2026-11-16; EXERCISE_FIT_TRACKER.md step 5) ────────────
@@ -354,21 +355,68 @@ OPTIONS_PER_SLOT = 3  # the AI may choose among the best few of a slot
 # slot's place (Wall Push-up puts weight on the hands).
 HAND_SLOT = ("hand", lambda e: e["body_part"] == "hand")
 
+# Fix 20 (2026-12-03): the balance slot follows the patient. Our research
+# backs balance at 60+ (ADA for diabetes; WHO from 65) and when under-weight
+# (frailty), and a plan with no main condition keeps the general shape.
+# Otherwise that place goes to an exercise our research links to the main
+# condition (fix 19): strength, mobility or stretch (walking and breathing
+# have their own places), never a hold or a hand exercise. None allowed: balance stays.
+MAIN_SLOT = "main condition"
+MAIN_SLOT_TYPES = ("strength", "mobility", "stretch")
+# Fix 22 B (2026-12-03): for these main conditions the strongest condition-specific
+# evidence is breathing exercises (asthma: Cochrane, Santino 2020), strength only
+# general guidance (EAACI 2025). The main-condition place then takes a second
+# breathing exercise with a research line, never the breathing slot's own best.
+MAIN_SLOT_BREATHING_FIRST = frozenset({"asthma_controlled"})
 
-def plan_slots(allowed: list[dict]) -> list[tuple[str, list[dict]]]:
+
+def plan_shape(main: list[str], age: int | None, bmi: float | None) -> dict:
+    """{"balance": keep the balance slot, "main": the main condition codes}.
+    An unknown age keeps balance (it may be 60+)."""
+    keep = (not main or age is None or age >= OLDER_AGE or (bmi is not None and bmi < UNDERWEIGHT_BMI))
+    return {"balance": keep, "main": list(main)}
+
+
+def _slot_list(shape: dict | None) -> tuple:
+    if not shape or shape.get("balance", True):
+        return SLOTS
+    main = set(shape.get("main") or [])
+    types = MAIN_SLOT_TYPES + (("breathing",) if main & MAIN_SLOT_BREATHING_FIRST else ())
+    fits = lambda e: (bool(main & set(e.get("benefit_by_code") or {})) and e["exercise_type"] in types
+                      and e["body_part"] != "hand")
+    return tuple((MAIN_SLOT, fits) if n == "balance" else (n, f) for n, f in SLOTS)
+
+
+def main_slot_used(allowed: list[dict], shape: dict | None) -> bool:
+    """Whether the balance slot was given to the main condition (fix 20)."""
+    return any(name == MAIN_SLOT for name, _ in plan_slots(allowed, shape))
+
+
+def plan_slots(allowed: list[dict], shape: dict | None = None) -> list[tuple[str, list[dict]]]:
     """The plan's slots after the core exercise: (slot name, options), best
     fit first. Within a slot the usefulness rank decides, "safe" or "modify"
     alike (a "modify" keeps its caution note). An empty slot is left out;
     the plan is then filled up to MAX_EXERCISES with the best-ranked other
     allowed exercises ("other"), never a holding one, another walking one or
     a hand one. When hand exercises are allowed (a hand patient, see
-    candidates()), the hand slot replaces the upper-body strength slot."""
+    candidates()), the hand slot replaces the upper-body strength slot.
+    `shape` (plan_shape(), fix 20): without balance, the balance slot is the
+    main condition's; with no option there, it is balance again. None: as before."""
     pool = [e for e in allowed if e["activity_type"] not in CORE_AEROBIC and e["exercise_type"] != "isometric"]
     by_rank = lambda options: sorted(options, key=lambda e: e["rank"])
     hand = any(HAND_SLOT[1](e) for e in pool)
     slots, used = [], set()
-    for name, fits in (HAND_SLOT if hand and n == "upper-body strength" else (n, f) for n, f in SLOTS):
+    for name, fits in (HAND_SLOT if hand and n == "upper-body strength" else (n, f) for n, f in _slot_list(shape)):
         options = by_rank(e for e in pool if fits(e))
+        if name == MAIN_SLOT:
+            options = [e for e in options if e["activity_type"] not in used]
+            breathing = by_rank(e for e in pool if e["exercise_type"] == "breathing")
+            keep = breathing[0]["activity_type"] if breathing else None  # the breathing slot's own best (fix 22 B)
+            second = [e for e in options if e["exercise_type"] == "breathing" and e["activity_type"] != keep]
+            options = second or [e for e in options if e["exercise_type"] != "breathing"]
+        if not options and name == MAIN_SLOT:  # nothing for the main condition: balance after all
+            name, fits = next((n, f) for n, f in SLOTS if n == "balance")
+            options = by_rank(e for e in pool if fits(e))
         if not options and name in SLOT_STANDINS:
             options = by_rank(e for e in pool if SLOT_STANDINS[name](e))
         options = [e for e in options if e["activity_type"] not in used][:OPTIONS_PER_SLOT]
@@ -382,12 +430,12 @@ def plan_slots(allowed: list[dict]) -> list[tuple[str, list[dict]]]:
     return slots
 
 
-def balanced_plan(allowed: list[dict], picks: dict[str, str] | None = None) -> list[dict]:
+def balanced_plan(allowed: list[dict], picks: dict[str, str] | None = None, shape: dict | None = None) -> list[dict]:
     """The core exercise, then one exercise per slot: `picks` (slot name ->
     activity_type, one of that slot's options) or the slot's best fit."""
     core = core_exercise(allowed)
     chosen = [core] if core else []
-    for name, options in plan_slots(allowed):
+    for name, options in plan_slots(allowed, shape):
         pick = (picks or {}).get(name)
         chosen.append(next((e for e in options if e["activity_type"] == pick), options[0]))
     return chosen[:MAX_EXERCISES]
@@ -801,7 +849,7 @@ def review_summary(db: Session, doctor_id: str | None = None) -> dict:
 # ── Condition buttons (fix 17 F, 2026-12-01) ────────────────────────────────
 
 def condition_buttons(db: Session, codes: list[str], names: dict[str, str], crossed: dict[str, dict],
-                      back: dict[str, str], readings: dict | None = None) -> dict:
+                      back: dict[str, str], readings: dict | None = None, main: list[str] = ()) -> dict:
     """What the doctor's condition buttons show: per condition, what the
     safety grid leaves out for it ("avoid"), whether it can be crossed out
     (never a "refer" condition) and its state; and, apart, what the readings
@@ -820,7 +868,9 @@ def condition_buttons(db: Session, codes: list[str], names: dict[str, str], cros
             continue
         out.append({"code": code, "name": names.get(code) or c.display_name,
                     "crossable": c.bucket == "supported", "left_out": avoided.get(code, []),
-                    "crossed": crossed.get(code), "back": back.get(code)})
+                    "crossed": crossed.get(code), "back": back.get(code),
+                    # Fix 19: the main condition(s), and which others the doctor can make main
+                    "main": code in main, "can_be_main": c.bucket == "supported" and not crossed.get(code)})
     blocked, lines = reading_limits(db, codes, readings)
     fixed = [{"line": line, "left_out": [exercise_names[k] for k, why in blocked.items() if why == line]}
              for line in lines]

@@ -36,6 +36,7 @@ from agent.prompts import DRAFT
 from app.source import clinic
 from store import cards as condition_cards
 from store import crossed as crossed_store
+from store import main_condition as main_store
 from store import plans as plan_store
 from store.db import session
 from store.models import AskQuestion, Condition, Exercise, PlanProposal
@@ -90,7 +91,7 @@ def _evidence(e: dict) -> str:
 def _ask_ai(assessment: dict, patient: dict, allowed: list[dict], facts: dict | None = None) -> AIDraft:
     """`facts`: {keep, tidy} (questions_for_ai) and left_out (the rules'
     leave-out lines)."""
-    slots = plan_store.plan_slots(allowed)
+    slots = plan_store.plan_slots(allowed, (facts or {}).get("shape"))  # fix 20
     lines = "\n".join(f"{i}. {name} (return one activity_type from this list, not the part's name):\n"
                       + "\n".join(f"   - {_option(e)}" + ("  [best fit]" if j == 0 else "")
                                   for j, e in enumerate(options))
@@ -117,10 +118,12 @@ def patient_for_ai(assessment: dict, patient: dict) -> dict:
     the AI justified a balance exercise with cetirizine's drowsiness). The
     exercise screening's note is left out too: it is shown to the doctor
     once, and the AI kept repeating it in its reason (fix 15, B3)."""
-    shared = {k: v for k, v in patient.items() if k not in ("eligibility_note", "crossed")}
+    shared = {k: v for k, v in patient.items() if k not in ("eligibility_note", "crossed", "main")}
     crossed = patient.get("crossed") or {}  # fix 17 F: no longer active, a doctor crossed them out
+    main = patient.get("main") or []  # fix 19: what the plan is mostly for
     return {**shared, "problem": assessment["problem"], "body_area": assessment["body_area"],
-            "conditions": [{"code": c["code"], "name": c["name"], **({"crossed_out": True} if c["code"] in crossed else {})}
+            "conditions": [{"code": c["code"], "name": c["name"], **({"crossed_out": True} if c["code"] in crossed else {}),
+                            **({"main": True} if c["code"] in main else {})}
                            for c in assessment["conditions"]],
             "concerns": [c for c in assessment["concerns"] if not c.lower().startswith("medicine:")]}
 
@@ -140,6 +143,7 @@ SLOT_WORKS = {"leg strength": "Leg strength: works the leg muscles used to stand
               "balance": "Balance: trains steadiness on the feet.",
               "breathing": "Breathing: slow, controlled breathing to end the session.",
               "hand": "Hand: keeps the fingers, thumb and wrist moving.",
+              plan_store.MAIN_SLOT: "For the main condition: in place of balance (fix 20).",
               "other": "Completes a balanced plan."}
 WHY_PART_CHARS = 70  # a few words; a longer AI part is dropped (shortened 2026-12-01: too much to read)
 # Claims an exercise can't make (fix 17 C): a part with one is dropped.
@@ -153,34 +157,60 @@ def _numbers(text: str) -> set[str]:
     return {f"{float(n):g}" for n in _NUMBER.findall(text or "")}
 
 
+NOT_AIMED = "{label}: safe for it, but not aimed at it"  # fix 19: no research line for the main condition
+# Fix 22 C (2026-12-03): a balance exercise kept for age (fix 20) says so (WHO 2020:
+# balance for older adults; ADA: 60+ in diabetes) instead of NOT_AIMED.
+AGE_BALANCE = "Age {age}: balance work is advised for older adults, to lower the risk of falls"
+
+
 def why_parts(e: dict, parts: list[AIWhyPart] | None, codes: list[str], labels: dict[str, str],
-              known: set[str] = frozenset()) -> list[str]:
+              known: set[str] = frozenset(), main: list[str] = (), age: int | None = None) -> list[str]:
     """The AI's checked parts, "For BP: …" (fix 17 C, 2026-12-01): one per
     condition of the patient (never a concern), in the AI's order; every
     number from that condition's research line for this exercise
     (data/exercise_benefits.csv) or the patient's age / BMI; no claim words
-    (cure, prevent, treat…); at most WHY_PART_CHARS. A part that fails is dropped."""
-    evidence, real, out, seen = e.get("benefit_by_code") or {}, set(codes) - {"none"}, [], set()
+    (cure, prevent, treat…); at most WHY_PART_CHARS. A part that fails is dropped.
+
+    Fix 21 (2026-12-03): a part is kept only when our research has a line for
+    that condition and this exercise; without one the AI made it up
+    (882c28d0: "Knee: calm breathing between knee exercises"). An exercise
+    left with no part gets its slot's plain line (_why).
+
+    Fix 19 (2026-12-03): the main condition(s) come first, always: the AI's
+    checked part, else our research line, else NOT_AIMED when no research
+    line links this exercise to it.
+
+    Fix 22 C (2026-12-03): a balance exercise at OLDER_AGE or over with no
+    main-condition research line gets the age reason (AGE_BALANCE) first,
+    in place of NOT_AIMED."""
+    evidence, real, seen = e.get("benefit_by_code") or {}, set(codes) - {"none"}, {}
     for p in parts or []:
         code, text = p.condition.strip(), " ".join(p.text.split()).rstrip(".")
         if (code in real and code not in seen and text and len(text) <= WHY_PART_CHARS
-                and not _CLAIMS.search(text) and _numbers(text) <= _numbers(evidence.get(code, "")) | set(known)):
-            seen.add(code)
+                and not _CLAIMS.search(text) and _numbers(text) <= _numbers(evidence.get(code, "")) | set(known)
+                and code in evidence):  # fix 21: only where our research has a line for it
             text = text if text[:2].isupper() else text[0].lower() + text[1:]  # "BMI …" stays, "Builds …" -> "builds …"
-            out.append(f"{labels.get(code, code)}: {text}")
+            seen[code] = f"{labels.get(code, code)}: {text}"
         elif text:
             log.warning("Why part dropped for %s (%s): %r", e.get("activity_type"), code, text)
-    return out
+    first = [seen.get(m) or (f"{labels.get(m, m)}: {evidence[m]}" if m in evidence
+                             else NOT_AIMED.format(label=labels.get(m, m)))
+             for m in main]
+    if (e.get("exercise_type") == "balance" and age is not None and age >= plan_store.OLDER_AGE
+            and not any(m in evidence for m in main)):
+        first = [AGE_BALANCE.format(age=age)]
+    return first + [text for code, text in seen.items() if code not in main]
 
 
 def _why(e: dict, slot: str | None, ai_line: str | None, known: set[str] = frozenset(),
-         parts: list[AIWhyPart] | None = None, codes: list[str] = (), labels: dict[str, str] | None = None) -> str:
+         parts: list[AIWhyPart] | None = None, codes: list[str] = (), labels: dict[str, str] | None = None,
+         main: list[str] = (), age: int | None = None) -> str:
     """The exercise's "why" for the doctor. Fix 17 C (2026-12-01): the AI's
     checked parts per condition (why_parts), a few words each, e.g. "BP:
     lowers resting BP about 4-5 mmHg · Weight: burns energy". With none, the
     short line of its part of the plan. `ai_line` (the one-line why before
     fix 17 C) is no longer shown: kept so old callers still work."""
-    checked = why_parts(e, parts, list(codes), labels or {}, known)
+    checked = why_parts(e, parts, list(codes), labels or {}, known, main, age)  # fix 19: main condition(s) first
     if checked:
         return " · ".join(checked)
     # No checked part (rules draft, or every part dropped): a short plain line, not
@@ -189,7 +219,8 @@ def _why(e: dict, slot: str | None, ai_line: str | None, known: set[str] = froze
 
 
 def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset(), codes: list[str] = (),
-             labels: dict[str, str] | None = None) -> tuple[list[dict], list[str]]:
+             labels: dict[str, str] | None = None, main: list[str] = (),
+             shape: dict | None = None, age: int | None = None) -> tuple[list[dict], list[str]]:
     """The balanced plan with the AI's choice in each slot, at the rules'
     doses (store.plans.balanced_plan). Returns (exercises, problems); each
     exercise carries its own "why" for the doctor (shown under the exercise
@@ -197,7 +228,7 @@ def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
     is no option of any slot, or a second pick for one slot, is a problem,
     never fixed up; a slot the AI left out gets its best fit. The order is
     the plan's: walking first, breathing last."""
-    slots = plan_store.plan_slots(allowed)
+    slots = plan_store.plan_slots(allowed, shape)
     slot_of = {e["activity_type"]: name for name, options in slots for e in options}
     core = plan_store.core_exercise(allowed)
     # The AI sometimes writes the name instead of the id ("walking" for walk,
@@ -226,22 +257,26 @@ def _from_ai(answer: AIDraft, allowed: list[dict], known: set[str] = frozenset()
         problems.append("no exercises picked")
     if not answer.instructions.strip():
         problems.append("no instructions for the patient")
-    chosen = plan_store.balanced_plan(allowed, picks)
+    chosen = plan_store.balanced_plan(allowed, picks, shape)
     return [{**plan_store.plan_entry(e),
              "why": _why(e, None if e is core else slot_of.get(e["activity_type"]), whys.get(e["activity_type"]),
-                         known, parts.get(e["activity_type"]), codes, labels)}
+                         known, parts.get(e["activity_type"]), codes, labels, main, age)}
             for e in chosen], problems
 
 
-def _rules_whys(exercises: list[dict], allowed: list[dict]) -> list[dict]:
-    """A rules draft's exercises with their "why" too (2026-11-17): our
-    research line, else the rules' standard line (there is no AI line)."""
+def _rules_whys(exercises: list[dict], allowed: list[dict], main: list[str] = (),
+                labels: dict[str, str] | None = None, shape: dict | None = None,
+                age: int | None = None) -> list[dict]:
+    """A rules draft's exercises with their "why" too (2026-11-17): the main
+    condition's research line or NOT_AIMED (fix 19), else the rules'
+    standard line (there is no AI line)."""
     by_type = {e["activity_type"]: e for e in allowed}
-    slot_of = {e["activity_type"]: name for name, options in plan_store.plan_slots(allowed) for e in options}
+    slot_of = {e["activity_type"]: name for name, options in plan_store.plan_slots(allowed, shape) for e in options}
     core = plan_store.core_exercise(allowed)
     return [{**x, "why": _why(by_type.get(x["activity_type"], {}),
                               None if core and x["activity_type"] == core["activity_type"]
-                              else slot_of.get(x["activity_type"], "other"), None)}
+                              else slot_of.get(x["activity_type"], "other"), None, labels=labels, main=main,
+                              age=age)}
             for x in exercises]
 
 
@@ -287,6 +322,11 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
     codes = assessment["codes"]
     crossed = crossed or {}
     ex_codes = crossed_store.active(codes, crossed)  # the conditions that decide the exercises
+    # Fix 19: the main condition(s), first in every exercise's why (doctor recorded, else health history)
+    main = main_store.choose(db, patient_id, assessment, ex_codes)
+    labels = plan_store.condition_labels(db, ex_codes)
+    # Fix 20: balance only at 60+, under-weight or with no main condition; else that place is the main condition's
+    shape = plan_store.plan_shape(main["codes"], patient.get("age"), patient.get("bmi"))
     # The names as the rules decided them ("Diabetes, control not known …", "BP above target …"),
     # not the conditions' plain names ("Sugar under control"): fix 16 follow-up 11, 2026-11-30.
     decided = {c["code"]: c["name"] for c in assessment.get("conditions") or [] if c.get("name")}
@@ -303,7 +343,7 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         proposal = PlanProposal(
             patient_id=patient_id, assessment_id=assessment["id"], kind="update" if current else "starter",
             source=source, instructions=instructions, exercises=exercises, reason=reason, conditions=codes,
-            reason_details=details, crossed_out=crossed_store.snapshot(crossed),
+            reason_details=details, crossed_out=crossed_store.snapshot(crossed), main_condition=main,
             # The provisional line stays in the reason only (fix 17 A): it is not a question.
             ask_first=rules_asks(db, items, exercises) if asks is None else asks,
             changes=plan_store.exercise_changes(current.exercises, exercises) if current and exercises else [],
@@ -339,13 +379,16 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
         return why_this_draft(codes, names, left_out, profile_rules, concerns, answer, known, exercises,
                               plan_store.review_days(db),
                               [*warnings, *([provisional_short(provisional)] if provisional else []), *first],
-                              patient.get("eligibility_note"), crossed)
+                              patient.get("eligibility_note"), crossed,
+                              [main_text(main, names) if any(c != "none" for c in ex_codes) else None,
+                               balance_line(allowed, shape, exercises, names)], main["codes"])
 
     try:
         # No condition advice for the AI: the code adds it (patient_instructions()).
-        answer = ask_ai(assessment, {**patient, "crossed": crossed}, allowed,
-                        {**questions_for_ai(items), "left_out": [g["line"] for g in left_out]})
-        exercises, problems = _from_ai(answer, allowed, known, ex_codes, plan_store.condition_labels(db, ex_codes))
+        answer = ask_ai(assessment, {**patient, "crossed": crossed, "main": main["codes"]}, allowed,
+                        {**questions_for_ai(items), "left_out": [g["line"] for g in left_out], "shape": shape})
+        exercises, problems = _from_ai(answer, allowed, known, ex_codes, labels, main["codes"], shape,
+                                       patient.get("age"))
         problems += plan_store.violations(db, exercises, ex_codes, readings, codes) if not problems else []
     except Exception as exc:  # the rules draft the plan instead
         log.error("Draft AI call failed for patient %s: %s", patient_id, exc)
@@ -357,8 +400,8 @@ def build_draft(db: Session, patient_id: str, assessment: dict, patient: dict,
 
     log.warning("AI draft not used for patient %s: %s", patient_id, "; ".join(problems))
     exercises, profile_rules = plan_store.starter_exercises(db, ex_codes, patient.get("age"), patient.get("bmi"),
-                                                            readings=readings, card_codes=codes)
-    exercises = _rules_whys(exercises, allowed)
+                                                            readings=readings, card_codes=codes, shape=shape)
+    exercises = _rules_whys(exercises, allowed, main["codes"], labels, shape, patient.get("age"))
     broken = plan_store.violations(db, exercises, ex_codes, readings, codes)
     if broken or not exercises:  # can't happen with a consistent grid; never save a broken draft
         log.error("Rule draft broke the rules for patient %s: %s", patient_id, "; ".join(broken))
@@ -395,12 +438,40 @@ def provisional_short(line: str) -> str:
     return line.replace(" Please check the questions below before approving.", "")
 
 
+_MAIN_BY = {main_store.DOCTOR_RECORDED: "recorded by a doctor", main_store.HEALTH_HISTORY: "from the health history"}
+
+
+def main_text(main: dict, names: dict[str, str]) -> str:
+    """The "Why this draft" line on the main condition(s) (fix 19, 2026-12-03)."""
+    if not main["codes"]:
+        return ("No main condition: none of the active conditions was recorded by a doctor or in the health history"
+                + (f" ({main['note']})" if main["note"] else "") + ". Choose one below, then Generate again.")
+    what = ", ".join(short_name(names.get(c, c)) for c in main["codes"])
+    by = _MAIN_BY.get(main["by"], "chosen by a doctor")
+    return (f"Main condition{'s' if len(main['codes']) > 1 else ''}: {what} ({by}"
+            + (f"; {main['note']}" if main["note"] else "") + "; you can change it below).")
+
+
+def balance_line(allowed: list[dict], shape: dict, exercises: list[dict], names: dict[str, str]) -> str | None:
+    """Fix 20: the "Why this draft" line when the balance place went to the main condition."""
+    options = next((o for n, o in plan_store.plan_slots(allowed, shape) if n == plan_store.MAIN_SLOT), None)
+    if not options:
+        return None
+    kinds = {o["activity_type"] for o in options}
+    picked = next((x["name"] for x in exercises if x["activity_type"] in kinds), None)
+    what = ", ".join(short_name(names.get(c, c)) for c in shape["main"])
+    return (f"No balance exercise: under {plan_store.OLDER_AGE}, and {what} "
+            f"{'are the main conditions' if len(shape['main']) > 1 else 'is the main condition'}"
+            + (f"; {picked} added for it instead" if picked else "") + ". Add a balance exercise if you want one.")
+
+
 def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict], profile_rules: list[str],
                    concerns: list[str], answer: AIDraft | None, known: set[str], exercises: list[dict],
                    review_days: int, first: list[str], note: str | None,
-                   crossed: dict[str, dict] | None = None) -> str:
+                   crossed: dict[str, dict] | None = None, main_lines: list[str] = (),
+                   main_codes: list[str] = ()) -> str:
     """The summary: `first` lines (provisional, AI not used), the conditions,
-    a point per condition, what no point names of the leave-outs, the
+    the main condition (fix 19) and the balance swap (fix 20) (`main_lines`), a point per condition, what no point names of the leave-outs, the
     concerns, the dose, and the screening note last. The AI's points:
     only for the patient's conditions, one each, every number from the facts
     (names, leave-out lines, age, BMI); its concern line: every number from
@@ -411,6 +482,7 @@ def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict]
     lines = list(first)
     lines.append(f"This draft is for: {', '.join(names.get(c, c) for c in real)}." if real
                  else "This draft is for: no long-term condition in the record; a general starter plan.")
+    lines += [m for m in main_lines if m]
     facts = known | _numbers(" ".join([*names.values(), *(g["line"] for g in left_out)]))
     points: dict[str, str] = {}
     for p in (answer.points if answer else []):
@@ -420,7 +492,8 @@ def why_this_draft(codes: list[str], names: dict[str, str], left_out: list[dict]
             points[code] = text
         elif text:
             log.warning("Why-this-draft point dropped (%s): %r", code, text)
-    lines += [f"- {short_name(names.get(c, c))}: {points[c]}" for c in real if c in points]
+    in_order = [c for c in real if c in main_codes] + [c for c in real if c not in main_codes]  # fix 19: main first
+    lines += [f"- {short_name(names.get(c, c))}: {points[c]}" for c in in_order if c in points]
     lines += [f"- {short_name(names.get(c, c))}: crossed out by {x.get('by_name') or 'a doctor'} on {x['at']}; "
               "not used to choose exercises." for c, x in crossed.items() if c in real]
     said = " ".join(points.values()).lower()

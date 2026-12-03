@@ -143,9 +143,11 @@ function lastRecorded(assessment, code) {
 // condition still leaves them out) or to uncross it. Saved for the patient; it stays until
 // uncrossed, or until a later visit records the condition again. A "doctor must write"
 // condition is locked; what the readings leave out can't be crossed out (a new reading changes it).
-function ConditionButtons({ buttons, assessment, onToggle }) {
+function ConditionButtons({ buttons, assessment, onToggle, onMain }) {
   if (!buttons.conditions.length && !buttons.fixed.length) return null;
   const today = new Date();
+  // Fix 19: the main condition(s). A change posts the whole new list; [] goes back to the record's.
+  const mains = buttons.conditions.filter((c) => c.main).map((c) => c.code);
   return (
     <div className="small condition-buttons">
       <strong>Conditions for choosing exercises</strong>
@@ -156,6 +158,16 @@ function ConditionButtons({ buttons, assessment, onToggle }) {
           return (
             <li key={c.code}>
               {c.crossed ? <s>{plainName(c.name)}</s> : <strong>{plainName(c.name)}</strong>}
+              {c.main && <span className="main-badge"> ★ Main</span>}{" "}
+              {c.main ? (
+                <button className="link small" onClick={() => onMain(mains.filter((m) => m !== c.code))}>
+                  Not main
+                </button>
+              ) : c.can_be_main ? (
+                <button className="link small" onClick={() => onMain([...mains, c.code])}>
+                  Make main
+                </button>
+              ) : null}
               {" — "}
               {c.crossed
                 ? `crossed out on ${c.crossed.at}: not used to choose exercises`
@@ -331,6 +343,17 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
     }
   }
 
+  // Fix 19: the doctor changes the main condition(s); used from the next "Generate again".
+  async function chooseMain(codes) {
+    setError("");
+    try {
+      await api("POST", `/patients/${patientId}/main`, { doctor_id: doctor.id, codes });
+      setCrossVersion((v) => v + 1);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
   const update = (i, field, value) => setExercises((xs) => xs.map((x, j) => (j === i ? { ...x, [field]: value } : x)));
   const remove = (i) => setExercises((xs) => xs.filter((_, j) => j !== i));
   function add(kind) {
@@ -433,7 +456,7 @@ function ReviewCard({ p, patientId, assessment, doctor, onChanged }) {
         ))}
         {exercises.length === 0 && <div className="small muted">No exercises yet.</div>}
         {/* Fix 17 (2026-12-01): the weekly walking line is gone; "Dose" in "Why this draft" says it. */}
-        <ConditionButtons buttons={buttons} assessment={assessment} onToggle={toggleCross} />
+        <ConditionButtons buttons={buttons} assessment={assessment} onToggle={toggleCross} onMain={chooseMain} />
         <select className="small" value="" onChange={(ev) => add(ev.target.value)} disabled={!unused.length}>
           <option value="">+ Add an exercise…</option>
           {allowedToAdd.map((c) => (

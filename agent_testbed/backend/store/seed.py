@@ -54,6 +54,7 @@ ADDED_COLUMNS = (
     f'ALTER TABLE "{SCHEMA}".plan_proposals ADD COLUMN IF NOT EXISTS reason_details TEXT',
     f'ALTER TABLE "{SCHEMA}".plan_proposals ADD COLUMN IF NOT EXISTS crossed_out JSON',
     f'ALTER TABLE "{SCHEMA}".plans ADD COLUMN IF NOT EXISTS crossed_out JSON',
+    f'ALTER TABLE "{SCHEMA}".plan_proposals ADD COLUMN IF NOT EXISTS main_condition JSON',  # fix 19
 )
 
 

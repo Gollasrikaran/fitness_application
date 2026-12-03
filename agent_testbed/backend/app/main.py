@@ -21,8 +21,9 @@ from app.config import settings
 from app.db import fetch_one, pool
 from app.source import USING_API, clinic
 from store import assessments as assessment_store
-from store import cases as case_store
+from store import cases as case_store
 from store import crossed as crossed_store
+from store import main_condition as main_store
 from store import messages as message_store
 from store import plans as plan_store
 from store.db import session
@@ -238,8 +239,11 @@ def condition_buttons(patient_id: str, conditions: str = ""):
     with session() as db:
         a = assessment_store.assessment_dict(_assessment_of(db, patient_id))
         names = {c["code"]: c["name"] for c in (a or {}).get("conditions") or [] if c.get("name")}
-        return plan_store.condition_buttons(db, codes, names, crossed_store.state(db, patient_id, a),
-                                            crossed_store.recently_back(db, patient_id, a), _readings_for(db, patient_id))
+        crossed = crossed_store.state(db, patient_id, a)
+        main = main_store.choose(db, patient_id, a, [c for c in codes if c not in crossed])  # fix 19
+        out = plan_store.condition_buttons(db, codes, names, crossed, crossed_store.recently_back(db, patient_id, a),
+                                           _readings_for(db, patient_id), main=main["codes"])
+        return {**out, "main": main}
 
 
 class CrossIn(BaseModel):
@@ -259,6 +263,25 @@ def cross_condition(patient_id: str, body: CrossIn):
         except ValueError as exc:  # a "refer" condition: a doctor must write the plan
             raise HTTPException(422, str(exc))
         return {"crossed": crossed_store.snapshot(_crossed_for(db, patient_id))}
+
+
+class MainIn(BaseModel):
+    doctor_id: str = Field(min_length=1)
+    codes: list[str]  # [] = back to the record's main conditions
+
+
+@app.post("/patients/{patient_id}/main")
+def choose_main(patient_id: str, body: MainIn):
+    """The doctor chooses the patient's main condition(s) (fix 19): first in
+    every exercise's why, from the next draft. [] goes back to the record's
+    (doctor recorded, else health history). Saved in main_conditions, one row
+    per action."""
+    with session() as db:
+        try:
+            main_store.set_main(db, patient_id, body.codes, body.doctor_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        return {"ok": True}
 
 
 class ExerciseIn(BaseModel):

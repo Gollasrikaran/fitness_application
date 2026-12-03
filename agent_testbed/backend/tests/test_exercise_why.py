@@ -40,22 +40,34 @@ def test_short_parts_with_short_labels_in_the_ais_order(db):
     assert w["walk"] == "BP: lowers resting BP about 4-5 mmHg · Weight: burns energy · Tinea: walk when it is cool"
 
 
-def test_a_condition_with_no_research_gets_general_words(db):
-    w = whys(db, {"single_leg_stand": [("obesity", "steadier on the feet")]})
-    assert w["single_leg_stand"] == "Weight: steadier on the feet"
+def test_a_part_with_no_research_line_is_dropped_for_the_slot_line(db):
+    """Fix 21 (2026-12-03): no research line for obesity and Standing on One Leg, so the AI
+    made it up (882c28d0: "Knee: calm breathing between knee exercises")."""
+    w = whys(db, {"single_leg_stand": [("obesity", "steadier on the feet")],
+                  "slow_breathing": [("obesity", "calm breathing")]})
+    assert w["single_leg_stand"] == "Balance: trains steadiness on the feet."
+    assert w["slow_breathing"] == "Breathing: slow, controlled breathing to end the session."
     assert "safety rules" not in " ".join(w.values())
 
 
+def test_obesity_parts_from_the_new_research_lines_are_kept(db):
+    """Fix 21: obesity lines for walking-type and strength exercises (research/OBESITY.md)."""
+    w = whys(db, {"sit_to_stand": [("obesity", "keeps muscle while losing weight")],
+                  "walk": [("obesity", "lowers belly fat even when weight doesn't change")]})
+    assert w["sit_to_stand"] == "Weight: keeps muscle while losing weight"
+    assert w["walk"] == "Weight: lowers belly fat even when weight doesn't change"
+
+
 def test_a_long_part_is_dropped(db):
-    w = whys(db, {"single_leg_stand": [("obesity", "builds steadiness on the feet as body weight changes over "
-                                                   "the months, which helps"), ("bp_controlled", "keeps effort light")]})
-    assert w["single_leg_stand"] == "BP: keeps effort light"
+    w = whys(db, {"sit_to_stand": [("obesity", "builds thigh muscle as body weight changes over the months, "
+                                               "which helps daily movement"), ("bp_controlled", "keeps effort light")]})
+    assert w["sit_to_stand"] == "BP: keeps effort light"
 
 
 def test_a_part_for_a_concern_or_unknown_code_or_twice_is_dropped(db):
-    w = whys(db, {"single_leg_stand": [("weakness", "builds strength"), ("obesity", "keeps him steady"),
-                                       ("obesity", "a second obesity part")]})
-    assert w["single_leg_stand"] == "Weight: keeps him steady"
+    w = whys(db, {"sit_to_stand": [("weakness", "builds strength"), ("obesity", "keeps muscle"),
+                                   ("obesity", "a second obesity part")]})
+    assert w["sit_to_stand"] == "Weight: keeps muscle"
 
 
 def test_a_number_from_another_conditions_research_is_dropped(db):
@@ -71,8 +83,8 @@ def test_an_invented_number_falls_back_to_the_short_line(db):
 
 
 def test_the_patients_bmi_may_be_quoted(db):
-    w = whys(db, {"single_leg_stand": [("obesity", "At BMI 31.2 balance gets harder")]})
-    assert w["single_leg_stand"] == "Weight: at BMI 31.2 balance gets harder"
+    w = whys(db, {"sit_to_stand": [("obesity", "At BMI 31.2 keeps thigh muscle")]})
+    assert w["sit_to_stand"] == "Weight: at BMI 31.2 keeps thigh muscle"
 
 
 def test_claim_words_are_dropped(db):
@@ -98,4 +110,40 @@ def test_a_rules_draft_has_short_lines_and_no_internal_note(db):
 def test_the_ai_sees_each_research_line_with_its_condition_code(db):
     allowed, _ = plans.candidates(db, ["bp_controlled", "obesity"], 57, 31.2)
     push = next(e for e in allowed if e["activity_type"] == "wall_pushup")
-    assert "(EVIDENCE bp_controlled: " in _option(push) and "EVIDENCE obesity" not in _option(push)
+    assert "(EVIDENCE bp_controlled: " in _option(push) and "(EVIDENCE obesity: " in _option(push)  # fix 21
+    breathe = next(e for e in allowed if e["activity_type"] == "slow_breathing")
+    assert "(EVIDENCE bp_controlled: " in _option(breathe) and "EVIDENCE obesity" not in _option(breathe)
+
+
+def test_882c28d0_the_made_up_knee_parts_are_dropped(db):
+    """Fix 21 (2026-12-03): 882c28d0 (knee, tinea, no main condition) got "Knee: arm strength without
+    knee load", "Knee: steadier balance around the knee", "Knee: calm breathing between knee
+    exercises": no knee research line for those exercises."""
+    parts = {"walk": [("arthritis_knee", "walking is core knee arthritis care")],
+             "wall_pushup": [("arthritis_knee", "arm strength without knee load")],
+             "single_leg_stand": [("arthritis_knee", "steadier balance around the knee")],
+             "slow_breathing": [("arthritis_knee", "calm breathing between knee exercises")]}
+
+    def ask(_a, _p, _allowed, _facts=None):  # as on 3 Dec: Seated Knee Straightening for leg strength
+        return AIDraft(exercises=[AIPick(activity_type=k, parts=[AIWhyPart(condition=c, text=t)
+                                                                 for c, t in parts.get(k, [])])
+                                  for k in ("walk", "seated_knee_extension", "wall_pushup", "single_leg_stand",
+                                            "slow_breathing")], instructions="Go slowly.")
+    p = build_draft(db, "p1", assessment(["arthritis_knee", "skin_fungal"]), {"age": 63, "sex": "MALE", "bmi": 20.8},
+                    ask_ai=ask)
+    assert p.source == "ai", p.reason
+    w = {e["activity_type"]: e["why"] for e in p.exercises}
+    assert w["walk"] == "Knee: walking is core knee arthritis care"
+    assert w["wall_pushup"] == "Upper-body strength: works the arm, shoulder and chest muscles."
+    # fix 22 C: 63, so the balance exercise gives the age reason
+    assert w["single_leg_stand"] == "Age 63: balance work is advised for older adults, to lower the risk of falls"
+    assert w["slow_breathing"] == "Breathing: slow, controlled breathing to end the session."
+
+
+def test_every_obesity_research_line_loads():
+    """Fix 21: 11 obesity lines (research/OBESITY.md); a line with no grid rule would be dropped."""
+    from store.seed import _from_csv
+    _, _, rules = _from_csv()
+    lines = {a for (c, a), r in rules.items() if c == "obesity" and r["benefit"]}
+    assert lines == {"walk", "march_in_place", "seated_march", "running", "sit_to_stand", "calf_raise",
+                     "seated_knee_extension", "standing_hip_abduction", "mini_squat", "glute_bridge", "wall_pushup"}

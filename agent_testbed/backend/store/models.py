@@ -264,6 +264,19 @@ class CrossedCondition(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class MainChoice(Base):
+    """Fix 19 (2026-12-03): a doctor chose the patient's main condition(s),
+    or went back to the record's ([]). One row per action; the latest row
+    per patient is the current choice. store.main_condition"""
+    __tablename__ = "main_conditions"
+    __table_args__ = (Index("ix_main_conditions_patient", "patient_id", "created_at"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    patient_id: Mapped[str] = mapped_column(String(36))
+    codes: Mapped[list] = mapped_column(JSON, default=list)  # [] = back to the record's main conditions
+    by_doctor: Mapped[str] = mapped_column(String(36))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class Plan(Base):
     """A plan the patient follows. Every row was approved by a doctor."""
     __tablename__ = "plans"
@@ -301,6 +314,7 @@ class PlanProposal(Base):
     # The full rule lines behind the reason (readings with dates, the doses line), folded on screen (fix 17 B)
     reason_details: Mapped[str] = mapped_column(Text, default="")
     crossed_out: Mapped[list | None] = mapped_column(JSON, nullable=True)  # fix 17 F: crossed out when drafted
+    main_condition: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # fix 19: {codes, by, at, note}
     conditions: Mapped[list] = mapped_column(JSON, default=list)
     patient_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     based_on_plan_id: Mapped[str | None] = mapped_column(ForeignKey("plans.id"), nullable=True)

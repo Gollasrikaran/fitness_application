@@ -41,8 +41,9 @@ def test_the_summary_says_which_conditions_the_draft_is_for_then_a_point_each(db
     p = draft([BP_ABOVE, TINEA], db, ai(GOOD))
     lines = p.reason.splitlines()
     assert lines[0] == "This draft is for: BP above target (150/95 on 2026-10-20), Fungal skin infection (tinea)."
-    assert lines[1] == f"- BP above target: {GOOD[0][1]}"
-    assert lines[2] == f"- Fungal skin infection: {GOOD[1][1]}"
+    assert lines[1].startswith("No main condition:")  # fix 19: no evidence lines here, so nothing in the record's Conditions
+    assert lines[2] == f"- BP above target: {GOOD[0][1]}"
+    assert lines[3] == f"- Fungal skin infection: {GOOD[1][1]}"
 
 
 def test_the_ai_gets_the_leave_outs(db):
